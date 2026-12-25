@@ -7,7 +7,7 @@ use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::{BoundsMode, DisplayObjectBase, HitTestOptions, TDisplayObject};
 use crate::drawing::Drawing;
 use crate::library::MovieLibrarySource;
-use crate::tag_utils::SwfMovie;
+use crate::tag_utils::{SwfMovie, SwfSlice};
 use crate::tessellation_cache::TessellationCache;
 use crate::vminterface::Instantiator;
 use core::fmt;
@@ -50,13 +50,16 @@ impl<'gc> Graphic<'gc> {
     pub fn from_swf_tag(
         context: &mut UpdateContext<'gc>,
         swf_shape: swf::Shape,
+        tag_data: SwfSlice,
         movie: SwfMovie<'gc>,
     ) -> Self {
         let shared = GraphicShared {
             id: swf_shape.id,
             shape_bounds: swf_shape.shape_bounds,
             edge_bounds: swf_shape.edge_bounds,
-            shape: swf_shape,
+            has_records: !swf_shape.shape.is_empty(),
+            source: Some((tag_data, swf_shape.version)),
+            parsed: OnceCell::new(),
             movie,
             scaled_handle: RefCell::new(TessellationCache::new()),
         };
@@ -79,18 +82,9 @@ impl<'gc> Graphic<'gc> {
             id: 0,
             shape_bounds: Default::default(),
             edge_bounds: Default::default(),
-            shape: swf::Shape {
-                version: 32,
-                id: 0,
-                shape_bounds: Default::default(),
-                edge_bounds: Default::default(),
-                flags: swf::ShapeFlag::empty(),
-                styles: swf::ShapeStyles {
-                    fill_styles: Vec::new(),
-                    line_styles: Vec::new(),
-                },
-                shape: Vec::new(),
-            },
+            has_records: false,
+            source: None,
+            parsed: OnceCell::new(),
             movie: *context.root_swf,
             scaled_handle: RefCell::new(TessellationCache::new()),
         };
@@ -149,8 +143,17 @@ impl<'gc> Graphic<'gc> {
             .library
             .library_for_movie(shared.movie)
             .expect("Graphic's movie has a library");
+        // Parsed only for tessellation, then dropped to save memory.
+        let parsed;
+        let shape = match shared.parsed.get() {
+            Some(shape) => shape.as_ref(),
+            None => {
+                parsed = shared.parse();
+                &parsed
+            }
+        };
         let new_handle = context.renderer.register_shape_with_scale(
-            (&shared.shape).into(),
+            shape.into(),
             &MovieLibrarySource { library },
             current_scale,
         );
@@ -248,7 +251,7 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
 
         if let Some(drawing) = self.0.drawing.get() {
             drawing.borrow().render(context);
-        } else if !self.0.shared.get().shape.shape.is_empty() {
+        } else if self.0.shared.get().has_records {
             let transform = context.transform_stack.transform();
 
             // Calculate the current scale from the transform, to determine if
@@ -283,7 +286,9 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
                     return true;
                 }
             } else {
-                let shape = &self.0.shared.get().shape;
+                let shared = self.0.shared.get();
+                // Hit tests run often, so keep the parsed shape from the first one on.
+                let shape = shared.parsed.get_or_init(|| Box::new(shared.parse()));
                 return ruffle_render::shape_utils::shape_hit_test(shape, point, &local_matrix);
             }
         }
@@ -332,8 +337,14 @@ struct GraphicShared<'gc> {
     movie: SwfMovie<'gc>,
     id: CharacterId,
 
+    has_records: bool,
+
+    /// The `DefineShape` tag body and version; `None` for an empty graphic.
     #[collect(require_static)]
-    shape: swf::Shape,
+    source: Option<(SwfSlice, u8)>,
+
+    #[collect(require_static)]
+    parsed: OnceCell<Box<swf::Shape>>,
 
     #[collect(require_static)]
     shape_bounds: Rectangle<Twips>,
@@ -343,4 +354,13 @@ struct GraphicShared<'gc> {
 
     #[collect(require_static)]
     scaled_handle: RefCell<TessellationCache>,
+}
+
+impl GraphicShared<'_> {
+    fn parse(&self) -> swf::Shape {
+        let (data, version) = self.source.as_ref().expect("graphic has shape data");
+        data.read_from(0)
+            .read_define_shape(*version)
+            .expect("shape was already parsed once during preload")
+    }
 }

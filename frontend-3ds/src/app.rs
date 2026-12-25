@@ -122,6 +122,7 @@ impl LogBackend for FileLogBackend {
 pub fn run() {
     init_log_file();
     install_panic_hook();
+    crate::memory::reserve();
     unsafe {
         // Enable New 3DS 804MHz mode when available (no-op on Old 3DS / emulator).
         let _ = ctru_sys::osSetSpeedupEnable(true);
@@ -824,6 +825,8 @@ impl<'a> App<'a> {
             .to_string_lossy()
             .to_string();
         rlog!("Loading {name}...");
+        self.draw_bottom_game_ui(&name, false, Mode::Movement);
+        draw_status("1: leyendo archivo");
 
         let swf = match fs::read(path) {
             Ok(swf) => swf,
@@ -835,6 +838,7 @@ impl<'a> App<'a> {
             }
         };
 
+        draw_status("2: descomprimiendo");
         let url = format!("file://{}", path.display().to_string().replace('\\', "/"));
         let movie = match SwfMovieData::from_data(&swf, url, None, None) {
             Ok(movie) => movie,
@@ -883,6 +887,7 @@ impl<'a> App<'a> {
         let file_len = swf.len();
         drop(swf);
         rlog!("memory: {}", heap_status());
+        draw_status("3: creando reproductor");
         let player = builder.build();
 
         rlog!("Parsed {file_len} bytes; entering adaptive GPU/software rendering loop.");
@@ -1007,6 +1012,8 @@ impl<'a> App<'a> {
         rlog!("input: held-at-launch keys seeded without synthetic press events");
         let mut logged_first_tick = false;
         let mut logged_first_render = false;
+        let mut ticks_done = 0u32;
+        let mut last_status = started;
 
         loop {
             if !self.apt.main_loop() {
@@ -1090,6 +1097,13 @@ impl<'a> App<'a> {
             if !logged_first_tick {
                 rlog!("loop: first tick begin frame={:?} dt_ms={:.2}", player.current_frame(), dt_ms);
             }
+            // Report every early step, then once a second.
+            ticks_done = ticks_done.saturating_add(1);
+            let report = ticks_done <= 10 || last_status.elapsed() >= Duration::from_secs(1);
+            if report {
+                last_status = Instant::now();
+                draw_status(&format!("4: logica, paso {ticks_done}"));
+            }
             let tick_start = Instant::now();
             player.tick(FloatDuration::from_millis(dt_ms));
             metrics.tick_ms += tick_start.elapsed().as_secs_f64() * 1000.0;
@@ -1111,7 +1125,13 @@ impl<'a> App<'a> {
                 if !logged_first_render {
                 rlog!("loop: first render begin frame={:?}", player.current_frame());
             }
+            if report {
+                draw_status(&format!("5: dibujando, paso {ticks_done}"));
+            }
             player.render();
+            if report {
+                draw_status(&format!("funcionando, paso {ticks_done}"));
+            }
             if !logged_first_render {
                 rlog!("loop: first render end frame={:?}", player.current_frame());
                 logged_first_render = true;
@@ -1382,6 +1402,49 @@ fn heap_status() -> String {
     // SAFETY: both values are only written by libctru before `main`.
     let (heap, linear) = unsafe { (__ctru_heap_size, ctru_sys::linearSpaceFree()) };
     format!("app heap {} KiB, linear free {} KiB", heap / 1024, linear / 1024)
+}
+
+/// Status area at the bottom of the lower screen, readable even after a crash
+/// is filmed or photographed.
+fn draw_status(message: &str) {
+    let Some(bottom) = renderer::bottom_framebuffer() else {
+        return;
+    };
+    unsafe extern "C" {
+        static __ctru_heap_size: u32;
+    }
+    // SAFETY: written by libctru before `main` only.
+    let heap = unsafe { __ctru_heap_size };
+    let memory = format!(
+        "RAM: {:.1} de {:.1} MB",
+        crate::memory::used() as f32 / 1048576.0,
+        heap as f32 / 1048576.0
+    );
+    // SAFETY: the framebuffer is valid and only drawn from this thread.
+    unsafe {
+        let buf = bottom.as_mut_slice();
+        let mut fb = crate::ui_text::FbTarget {
+            buf,
+            width: bottom.width,
+            height: bottom.height,
+            stride: bottom.stride_bytes,
+            bpp: bottom.bpp,
+            format: bottom.format,
+        };
+        fb.fill_rect(0, 188, 320, 52, 30, 30, 50);
+        crate::ui_text::draw_text(&mut fb, 8.0, 194.0, 14.0, message, (255, 255, 255));
+        crate::ui_text::draw_text(&mut fb, 8.0, 214.0, 14.0, &memory, (180, 240, 180));
+        let _ = ctru_sys::GSPGPU_FlushDataCache(buf.as_ptr() as *mut _, buf.len() as u32);
+        ctru_sys::gfxScreenSwapBuffers(ctru_sys::GFX_BOTTOM, false);
+    }
+}
+
+pub(crate) fn show_out_of_memory(size: usize) {
+    let message = format!("SIN MEMORIA: faltan {} KB", size.div_ceil(1024));
+    draw_status(&message);
+    rlog!("{message}");
+    // SAFETY: plain sleep, long enough to take a photo.
+    unsafe { ctru_sys::svcSleepThread(20_000_000_000) };
 }
 
 fn seed_input_state(input: &mut InputState, held: KeyPad) {

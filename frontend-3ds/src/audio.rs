@@ -112,6 +112,8 @@ impl NdspAudioBackend {
 
         let thread = std::thread::Builder::new()
             .name("ruffle-audio".into())
+            // MP3 decoding needs more than the small default stack.
+            .stack_size(128 * 1024)
             .spawn(move || audio_thread(proxy, stop2))
             .ok();
 

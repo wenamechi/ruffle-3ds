@@ -2,6 +2,9 @@
 mod downscale;
 
 #[cfg(target_os = "horizon")]
+mod memory;
+
+#[cfg(target_os = "horizon")]
 mod texture_pixels;
 
 // By default libctru gives up to 32 MiB to the linear heap (GPU/audio), which
