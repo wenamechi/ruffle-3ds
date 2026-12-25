@@ -15,6 +15,8 @@ jobs:
           apt-get install -y curl unzip build-essential clang libclang-dev default-jdk-headless
           curl -sSfL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain nightly -c rust-src
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "/opt/devkitpro/devkitARM/bin" >> "$GITHUB_PATH"
+          echo "/opt/devkitpro/tools/bin" >> "$GITHUB_PATH"
           curl -sSfL -o /tmp/makerom.zip https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.18.4/makerom-v0.18.4-ubuntu_x86_64.zip
           echo "dd596854718c195c6e3229286be485b122921715555af8ae5cf8e9a465d9f970  /tmp/makerom.zip" | sha256sum -c
           unzip -o /tmp/makerom.zip makerom -d /usr/local/bin
