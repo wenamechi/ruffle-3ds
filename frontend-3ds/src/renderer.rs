@@ -21,7 +21,9 @@ use ruffle_render::backend::{
     BitmapCacheEntry, Context3D, Context3DProfile, PixelBenderOutput, PixelBenderTarget,
     RenderBackend, ShapeHandle, ShapeHandleImpl, ViewportDimensions,
 };
+use crate::downscale;
 use ruffle_render::bitmap::{
+    BitmapFormat,
     Bitmap, BitmapHandle, BitmapHandleImpl, BitmapSource, PixelRegion, RgbaBufRead, SyncHandle,
 };
 use ruffle_render::commands::CommandList;
@@ -56,10 +58,24 @@ fn tessellation_scale() -> f32 {
         .unwrap_or(DEFAULT_TESSELLATION_SCALE)
 }
 
+/// Longest side kept for bitmaps. Override with a number in
+/// `sdmc:/3ds/ruffle/texmax` (lower saves memory, higher looks sharper).
+fn max_texture_side() -> u32 {
+    std::fs::read_to_string("/3ds/ruffle/texmax")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|v| (64..=1024).contains(v))
+        .unwrap_or(512)
+}
+
 #[derive(Clone, Debug)]
 struct FbBitmap {
+    /// Logical size, as the SWF sees it.
     width: u32,
     height: u32,
+    /// Size of the (possibly downscaled) pixels in `rgba`.
+    tex_width: u32,
+    tex_height: u32,
     rgba: Arc<Vec<u8>>,
 }
 
@@ -250,6 +266,7 @@ pub struct FramebufferRenderer {
     fallback_logged: bool,
     tessellator: ShapeTessellator,
     bitmaps: HashMap<u32, FbBitmap>,
+    max_texture_side: u32,
     next_bitmap_id: u32,
     cursor: Cursor,
     presents: Arc<AtomicU32>,
@@ -278,6 +295,7 @@ impl FramebufferRenderer {
             fallback_logged: false,
             tessellator: ShapeTessellator::new().with_tolerance_scale(tessellation_scale()),
             bitmaps: HashMap::new(),
+            max_texture_side: max_texture_side(),
             next_bitmap_id: 1,
             cursor,
             presents,
@@ -346,7 +364,7 @@ fn gpu_texture(
         .downcast_ref::<FbBitmapHandle>()?
         ._id;
     let bitmap = renderer.bitmaps.get(&handle_id)?;
-    if bitmap.width == 0 || bitmap.height == 0 || bitmap.width > 1024 || bitmap.height > 1024 {
+    if bitmap.width == 0 || bitmap.height == 0 || bitmap.tex_width > 1024 || bitmap.tex_height > 1024 {
         return None;
     }
     let mut cache = renderer.gpu_texture_cache.borrow_mut();
@@ -393,7 +411,7 @@ fn gpu_texture(
             converted = crate::texture_pixels::transform(&bitmap.rgba, multiply, add);
             &converted
         };
-        if !unsafe { ruffle_gpu_texture(texture.id, pixels.as_ptr(), bitmap.width, bitmap.height) }
+        if !unsafe { ruffle_gpu_texture(texture.id, pixels.as_ptr(), bitmap.tex_width, bitmap.tex_height) }
         {
             return None;
         }
@@ -876,12 +894,13 @@ impl RenderBackend for FramebufferRenderer {
     ) -> Result<BitmapHandle, Error> {
         let w = width.get();
         let h = height.get();
-        if w > 1024 || h > 1024 {
+        if w > 4096 || h > 4096 {
             crate::rlog!("renderer: rejected huge texture {}x{}", w, h);
             return Err(Error::Unimplemented("Texture too large for 3DS".into()));
         }
+        let (tw, th) = downscale::target_size(w, h, self.max_texture_side);
         let mut rgba = Vec::new();
-        let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        let bytes = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
         if rgba.try_reserve_exact(bytes).is_err() {
             crate::rlog!("renderer: OOM prevented on texture {}x{}", w, h);
             return Err(Error::Unimplemented("Out of 3DS FCRAM".into()));
@@ -890,49 +909,29 @@ impl RenderBackend for FramebufferRenderer {
         Ok(self.alloc_bitmap(FbBitmap {
             width: w,
             height: h,
+            tex_width: tw,
+            tex_height: th,
             rgba: Arc::new(rgba),
         }))
     }
 
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, Error> {
-        let rgba = bitmap.to_rgba();
-        let w = rgba.width();
-        let h = rgba.height();
-        let handle = self.alloc_bitmap(FbBitmap {
-            width: w,
-            height: h,
-            rgba: Arc::new(rgba.data().to_vec()),
-        });
-        Ok(handle)
+        let bitmap = shrink_bitmap(bitmap, self.max_texture_side)?;
+        Ok(self.alloc_bitmap(bitmap))
     }
 
     fn update_texture(
         &mut self,
         handle: &BitmapHandle,
         bitmap: Bitmap<'_>,
-        region: PixelRegion,
+        _region: PixelRegion,
     ) -> Result<(), Error> {
-        let Some(mut existing) = self.bitmap_from_handle(handle) else {
+        if self.bitmap_from_handle(handle).is_none() {
             return Err(Error::Unimplemented("Unknown bitmap handle".into()));
-        };
-        let rgba = bitmap.to_rgba();
-        let bw = rgba.width();
-        let bh = rgba.height();
-        let x0 = region.x_min.max(0) as u32;
-        let y0 = region.y_min.max(0) as u32;
-        let x1 = (region.x_max as u32).min(bw).min(existing.width);
-        let y1 = (region.y_max as u32).min(bh).min(existing.height);
-        let src_data = rgba.data();
-        let mut data = (*existing.rgba).clone();
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let src = ((y * bw + x) * 4) as usize;
-                let dst = ((y * existing.width + x) * 4) as usize;
-                data[dst..dst + 4].copy_from_slice(&src_data[src..src + 4]);
-            }
         }
-        existing.rgba = Arc::new(data);
-        self.update_bitmap_handle(handle, existing);
+        // `bitmap` holds the whole image, so rebuild the downscaled copy.
+        let bitmap = shrink_bitmap(bitmap, self.max_texture_side)?;
+        self.update_bitmap_handle(handle, bitmap);
         Ok(())
     }
 
@@ -1793,6 +1792,27 @@ fn draw_unit_rect(
     rasterize_triangle(fb, buf, v(tl), v(br), v(bl));
 }
 
+fn shrink_bitmap(bitmap: Bitmap<'_>, max_side: u32) -> Result<FbBitmap, Error> {
+    let bitmap = match bitmap.format() {
+        BitmapFormat::Rgb | BitmapFormat::Rgba => bitmap,
+        _ => bitmap.to_rgba(),
+    };
+    let channels = if bitmap.format() == BitmapFormat::Rgb { 3 } else { 4 };
+    let (w, h) = (bitmap.width(), bitmap.height());
+    let (tw, th) = downscale::target_size(w, h, max_side);
+    let rgba = downscale::to_rgba(bitmap.data(), channels, w, h, tw, th).ok_or_else(|| {
+        crate::rlog!("renderer: could not store bitmap {}x{}", w, h);
+        Error::Unimplemented("Out of 3DS memory".into())
+    })?;
+    Ok(FbBitmap {
+        width: w,
+        height: h,
+        tex_width: tw,
+        tex_height: th,
+        rgba: Arc::new(rgba),
+    })
+}
+
 fn sample_bitmap(bmp: &FbBitmap, u: f32, v: f32, repeat: bool, smoothed: bool) -> Option<Color> {
     let w = bmp.width as i32;
     let h = bmp.height as i32;
@@ -1804,13 +1824,17 @@ fn sample_bitmap(bmp: &FbBitmap, u: f32, v: f32, repeat: bool, smoothed: bool) -
     if !repeat && (x < 0.0 || y < 0.0 || x >= w as f32 || y >= h as f32) {
         return None;
     }
+    // Logical coordinates -> stored (downscaled) coordinates.
+    x *= bmp.tex_width as f32 / w as f32;
+    y *= bmp.tex_height as f32 / h as f32;
+    let (w, h) = (bmp.tex_width as i32, bmp.tex_height as i32);
     x = x.clamp(0.0, (w - 1) as f32);
     y = y.clamp(0.0, (h - 1) as f32);
 
     let sample = |ix: i32, iy: i32| -> [f32; 4] {
         let ix = ix.clamp(0, w - 1) as u32;
         let iy = iy.clamp(0, h - 1) as u32;
-        let idx = ((iy * bmp.width + ix) * 4) as usize;
+        let idx = ((iy * bmp.tex_width + ix) * 4) as usize;
         let p = &bmp.rgba[idx..idx + 4];
         [p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32]
     };
@@ -1834,7 +1858,7 @@ fn sample_bitmap(bmp: &FbBitmap, u: f32, v: f32, repeat: bool, smoothed: bool) -
         }
         out
     } else {
-        sample(x.round() as i32, y.round() as i32)
+        sample(x as i32, y as i32)
     };
 
     Some(Color {

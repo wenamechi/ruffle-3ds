@@ -142,6 +142,7 @@ pub fn run() {
         dev_mode: Path::new(DEV_FLAG).exists(),
         show_perf: false,
         fatal: None,
+        swf_info_cache: HashMap::new(),
     };
 
     let _ = fs::create_dir_all(SWF_DIR);
@@ -274,6 +275,7 @@ struct App<'a> {
     dev_mode: bool,
     show_perf: bool,
     fatal: Option<String>,
+    swf_info_cache: HashMap<PathBuf, String>,
 }
 
 #[derive(Clone)]
@@ -292,6 +294,7 @@ enum EntryKind {
 impl<'a> App<'a> {
     fn log_boot_info(&self) {
         rlog!("boot: ruffle_3ds starting");
+        rlog!("boot: {}", heap_status());
         rlog!(
             "boot: dev_mode={} diag_flag={} auto_present={}",
             self.dev_mode,
@@ -544,7 +547,8 @@ impl<'a> App<'a> {
                 );
                 fb.fill_rect(12, 58, 376, 1, 60, 80, 100);
 
-                if let Some(entry) = self.selected_entry() {
+                let selected = self.selected_entry().cloned();
+                if let Some(entry) = selected {
                     crate::ui_text::draw_text(
                         &mut fb,
                         12.0,
@@ -771,7 +775,20 @@ impl<'a> App<'a> {
         // details are drawn in draw_launcher
     }
 
-    fn describe_swf(&self, path: &Path) -> String {
+    fn describe_swf(&mut self, path: &Path) -> String {
+        if let Some(info) = self.swf_info_cache.get(path) {
+            return info.clone();
+        }
+        let info = Self::read_swf_info(path);
+        self.swf_info_cache.insert(path.to_path_buf(), info.clone());
+        info
+    }
+
+    fn read_swf_info(path: &Path) -> String {
+        // Reading the header decompresses the whole file; skip that for big ones.
+        if fs::metadata(path).is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
+            return "Large SWF (header not read)".to_owned();
+        }
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) => return format!("Could not read header: {error}"),
@@ -848,21 +865,27 @@ impl<'a> App<'a> {
             .with_gamepad_button_mapping(gamepad_mapping())
             .with_tick_mode(TickMode::ConstantRate)
             .with_autoplay(true);
-        match crate::audio::NdspAudioBackend::new() {
-            Ok(audio) => {
-                rlog!("audio: ndsp backend attached");
-                builder = builder.with_audio(audio);
-            }
-            Err(rc) => {
-                rlog!("audio: ndsp unavailable (rc=0x{rc:08x}), running silent");
+        // Sounds are copied into the mixer; `noaudio` saves that memory.
+        if Path::new("/3ds/ruffle/noaudio").exists() {
+            rlog!("audio: disabled by noaudio file");
+        } else {
+            match crate::audio::NdspAudioBackend::new() {
+                Ok(audio) => {
+                    rlog!("audio: ndsp backend attached");
+                    builder = builder.with_audio(audio);
+                }
+                Err(rc) => {
+                    rlog!("audio: ndsp unavailable (rc=0x{rc:08x}), running silent");
+                }
             }
         }
+        // The movie owns its own decompressed copy; free the file buffer.
+        let file_len = swf.len();
+        drop(swf);
+        rlog!("memory: {}", heap_status());
         let player = builder.build();
 
-        rlog!(
-            "Parsed {} bytes; entering adaptive GPU/software rendering loop.",
-            swf.len()
-        );
+        rlog!("Parsed {file_len} bytes; entering adaptive GPU/software rendering loop.");
         self.draw_bottom_game_ui(&name, false, Mode::Movement);
         self.run_player_loop(player.lock().unwrap(), cursor, presents, &name);
     }
@@ -1350,6 +1373,15 @@ fn memory_status() -> String {
             size / 1024
         )
     }
+}
+
+fn heap_status() -> String {
+    unsafe extern "C" {
+        static __ctru_heap_size: u32;
+    }
+    // SAFETY: both values are only written by libctru before `main`.
+    let (heap, linear) = unsafe { (__ctru_heap_size, ctru_sys::linearSpaceFree()) };
+    format!("app heap {} KiB, linear free {} KiB", heap / 1024, linear / 1024)
 }
 
 fn seed_input_state(input: &mut InputState, held: KeyPad) {
