@@ -1,0 +1,39 @@
+name: build-3ds
+on: [workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "true"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Herramientas
+        run: |
+          apt-get update
+          apt-get install -y curl unzip build-essential clang libclang-dev default-jdk-headless
+          curl -sSfL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain nightly -c rust-src
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          curl -sSfL -o /tmp/makerom.zip https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.18.4/makerom-v0.18.4-ubuntu_x86_64.zip
+          echo "dd596854718c195c6e3229286be485b122921715555af8ae5cf8e9a465d9f970  /tmp/makerom.zip" | sha256sum -c
+          unzip -o /tmp/makerom.zip makerom -d /usr/local/bin
+          chmod +x /usr/local/bin/makerom
+      - name: Compilar 3dsx
+        run: |
+          cargo install cargo-3ds --locked
+          mkdir -p frontend-3ds/romfs
+          cargo 3ds build --release -p ruffle_3ds
+      - name: Empaquetar CIA
+        run: |
+          OUT=target/armv6k-nintendo-3ds/release
+          cp frontend-3ds/dist/ruffle_3ds.rsf /tmp/app.rsf
+          printf '\nRomFs:\n  RootPath: "%s"\n' "$PWD/frontend-3ds/romfs" >> /tmp/app.rsf
+          makerom -f cia -o $OUT/ruffle_3ds.cia -elf $OUT/ruffle_3ds.elf -rsf /tmp/app.rsf \
+            -icon frontend-3ds/dist/ruffle_3ds.smdh -banner frontend-3ds/dist/banner.bnr -desc app:2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ruffle-3ds-old3ds
+          path: |
+            target/armv6k-nintendo-3ds/release/ruffle_3ds.cia
+            target/armv6k-nintendo-3ds/release/ruffle_3ds.3dsx
