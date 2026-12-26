@@ -107,6 +107,8 @@ struct FbDraw {
     kind: FbDrawKind,
     vertices: Box<[FbVertex]>,
     indices: Box<[u32]>,
+    /// Local-space box of the vertices: min x, min y, max x, max y.
+    bounds: [f32; 4],
     mask_index_count: usize,
 }
 
@@ -260,8 +262,9 @@ pub struct FramebufferRenderer {
 
 impl FramebufferRenderer {
     pub fn new(dimensions: ViewportDimensions, cursor: Cursor, presents: Arc<AtomicU32>) -> Self {
+        // The GPU path hangs on real Old 3DS hardware, so it is opt-in.
         let gpu =
-            !std::path::Path::new("/3ds/ruffle/software").exists() && unsafe { ruffle_gpu_init() };
+            std::path::Path::new("/3ds/ruffle/gpu").exists() && unsafe { ruffle_gpu_init() };
         crate::rlog!(
             "renderer: Citro3D vector acceleration {}",
             if gpu { "ready" } else { "disabled/unavailable" }
@@ -748,8 +751,13 @@ impl RenderBackend for FramebufferRenderer {
                     }
                 }
             };
+            let bounds = draw.vertices.iter().fold(
+                [f32::MAX, f32::MAX, f32::MIN, f32::MIN],
+                |b, v| [b[0].min(v.x), b[1].min(v.y), b[2].max(v.x), b[3].max(v.y)],
+            );
             draws.push(FbDraw {
                 kind,
+                bounds,
                 vertices: draw
                     .vertices
                     .into_iter()
@@ -1036,7 +1044,7 @@ impl FramebufferRenderer {
                     let combined = compose_transform(parent, transform);
                     if let Some(bmp) = bitmap_of(bitmap) {
                         let data = bmp.data.borrow();
-                        draw_bitmap(fb_info, fb, &data, &combined, *smoothing);
+                        draw_bitmap(fb_info, fb, &data, &combined);
                     } else {
                         self.frame_stats
                             .bump_unsupported_command("RenderBitmap(missing)");
@@ -1909,107 +1917,112 @@ fn sample_bitmap(bmp: &FbBitmap, u: f32, v: f32, repeat: bool, smoothed: bool) -
     })
 }
 
-fn draw_bitmap(fb: TopFb, buf: &mut [u8], bmp: &FbBitmap, transform: &Transform, smoothed: bool) {
-    let m = &transform.matrix;
-    let det = m.a * m.d - m.b * m.c;
-    if det.abs() < 0.000001 {
-        return;
-    }
-    let inv_a = m.d / det;
-    let inv_b = -m.b / det;
-    let inv_c = -m.c / det;
-    let inv_d = m.a / det;
-    let tx = m.tx.to_pixels() as f32;
-    let ty = m.ty.to_pixels() as f32;
-
-    let corners = [
-        (0.0f32, 0.0f32),
-        (bmp.width as f32, 0.0),
-        (bmp.width as f32, bmp.height as f32),
-        (0.0, bmp.height as f32),
-    ];
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for (x, y) in corners {
-        let sx = m.a * x + m.c * y + tx;
-        let sy = m.b * x + m.d * y + ty;
-        min_x = min_x.min(sx);
-        min_y = min_y.min(sy);
-        max_x = max_x.max(sx);
-        max_y = max_y.max(sy);
-    }
-    let x0 = min_x.floor().max(0.0) as usize;
-    let x1 = max_x.ceil().min(TOP_W as f32 - 1.0) as usize;
-    let y0 = min_y.floor().max(0.0) as usize;
-    let y1 = max_y.ceil().min(TOP_H as f32 - 1.0) as usize;
-
-    for py in y0..=y1 {
-        for px in x0..=x1 {
-            let sx = px as f32 + 0.5 - tx;
-            let sy = py as f32 + 0.5 - ty;
-            let u = inv_a * sx + inv_c * sy;
-            let v = inv_b * sx + inv_d * sy;
-            if let Some(color) = sample_bitmap(bmp, u, v, false, smoothed) {
-                let color = apply_color_transform(color, &transform.color_transform);
-                write_screen_pixel(fb, buf, px, py, color);
-            }
+fn draw_bitmap(fb: TopFb, buf: &mut [u8], bmp: &FbBitmap, transform: &Transform) {
+    let corner = |u: f32, v: f32| {
+        let (x, y) = transform_point(&transform.matrix, u * bmp.width as f32, v * bmp.height as f32);
+        RasterVertex {
+            x,
+            y,
+            color: Color::WHITE,
         }
+    };
+    let cx = &transform.color_transform;
+    for uv in [
+        [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)],
+        [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+    ] {
+        rasterize_textured(fb, buf, uv.map(|(u, v)| corner(u, v)), uv, bmp, cx, false);
     }
+}
+
+thread_local! {
+    /// Screen-space vertices of the draw being rasterized, reused between draws.
+    static SCRATCH: RefCell<Vec<RasterVertex>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether a local-space box can touch the top screen at all.
+fn on_screen(matrix: &ruffle_render::matrix::Matrix, bounds: [f32; 4]) -> bool {
+    let [x0, y0, x1, y1] = bounds;
+    let corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| transform_point(matrix, x, y));
+    !(corners.iter().all(|c| c.0 < 0.0)
+        || corners.iter().all(|c| c.0 > TOP_W as f32)
+        || corners.iter().all(|c| c.1 < 0.0)
+        || corners.iter().all(|c| c.1 > TOP_H as f32))
 }
 
 fn draw_shape(fb: TopFb, buf: &mut [u8], shape: &FbShape, transform: &Transform) {
     let cx = &transform.color_transform;
+    let identity = *cx == swf::ColorTransform::IDENTITY;
     for draw in &shape.draws {
-        let vertex = |index: u32| {
-            let v = draw.vertices.get(index as usize)?;
-            let (x, y) = transform_point(&transform.matrix, v.x, v.y);
-            Some((v, RasterVertex { x, y, color: v.color }))
-        };
-        for tri in draw.indices.chunks_exact(3) {
-            let (Some(a), Some(b), Some(c)) = (vertex(tri[0]), vertex(tri[1]), vertex(tri[2]))
-            else {
-                continue;
-            };
-            match &draw.kind {
-                FbDrawKind::Color => {
-                    let tint = |mut v: RasterVertex| {
-                        v.color = apply_color_transform(v.color, cx);
-                        v
-                    };
-                    rasterize_triangle(fb, buf, tint(a.1), tint(b.1), tint(c.1));
+        // Levels are far wider than the screen: most shapes can be skipped.
+        if !on_screen(&transform.matrix, draw.bounds) {
+            continue;
+        }
+        SCRATCH.with(|scratch| {
+            let mut screen = scratch.borrow_mut();
+            screen.clear();
+            let tint = matches!(draw.kind, FbDrawKind::Color) && !identity;
+            screen.extend(draw.vertices.iter().map(|v| {
+                let (x, y) = transform_point(&transform.matrix, v.x, v.y);
+                let color = if tint {
+                    apply_color_transform(v.color, cx)
+                } else {
+                    v.color
+                };
+                RasterVertex { x, y, color }
+            }));
+            for tri in draw.indices.chunks_exact(3) {
+                let [ia, ib, ic] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                let (Some(&a), Some(&b), Some(&c)) = (screen.get(ia), screen.get(ib), screen.get(ic))
+                else {
+                    continue;
+                };
+                if (a.x < 0.0 && b.x < 0.0 && c.x < 0.0)
+                    || (a.y < 0.0 && b.y < 0.0 && c.y < 0.0)
+                    || (a.x > TOP_W as f32 && b.x > TOP_W as f32 && c.x > TOP_W as f32)
+                    || (a.y > TOP_H as f32 && b.y > TOP_H as f32 && c.y > TOP_H as f32)
+                {
+                    continue;
                 }
-                FbDrawKind::Bitmap {
-                    matrix: m,
-                    handle,
-                    is_repeating,
-                    ..
-                } => {
-                    let Some(bmp) = handle.as_ref().and_then(bitmap_of) else {
-                        continue;
-                    };
-                    let uv = |v: &FbVertex| {
-                        (
-                            m[0][0] * v.x + m[1][0] * v.y + m[2][0],
-                            m[0][1] * v.x + m[1][1] * v.y + m[2][1],
-                        )
-                    };
-                    rasterize_textured(
-                        fb,
-                        buf,
-                        [a.1, b.1, c.1],
-                        [uv(a.0), uv(b.0), uv(c.0)],
-                        &bmp.data.borrow(),
-                        cx,
-                        *is_repeating,
-                    );
+                match &draw.kind {
+                    FbDrawKind::Color => rasterize_triangle(fb, buf, a, b, c),
+                    FbDrawKind::Bitmap {
+                        matrix: m,
+                        handle,
+                        is_repeating,
+                        ..
+                    } => {
+                        let Some(bmp) = handle.as_ref().and_then(bitmap_of) else {
+                            continue;
+                        };
+                        let uv = |v: &FbVertex| {
+                            (
+                                m[0][0] * v.x + m[1][0] * v.y + m[2][0],
+                                m[0][1] * v.x + m[1][1] * v.y + m[2][1],
+                            )
+                        };
+                        rasterize_textured(
+                            fb,
+                            buf,
+                            [a, b, c],
+                            [
+                                uv(&draw.vertices[ia]),
+                                uv(&draw.vertices[ib]),
+                                uv(&draw.vertices[ic]),
+                            ],
+                            &bmp.data.borrow(),
+                            cx,
+                            *is_repeating,
+                        );
+                    }
                 }
             }
-        }
+        });
     }
 }
 
+/// Affine texture mapping, one vertical screen span (contiguous in the rotated
+/// framebuffer) at a time, stepping 16.16 fixed-point texel coordinates.
 fn rasterize_textured(
     fb: TopFb,
     buf: &mut [u8],
@@ -2019,43 +2032,109 @@ fn rasterize_textured(
     cx: &swf::ColorTransform,
     repeat: bool,
 ) {
-    let area = edge(p[0].x, p[0].y, p[1].x, p[1].y, p[2].x, p[2].y);
-    if area.abs() < 0.0001 || bmp.rgba.is_empty() {
+    let (dx1, dy1) = (p[1].x - p[0].x, p[1].y - p[0].y);
+    let (dx2, dy2) = (p[2].x - p[0].x, p[2].y - p[0].y);
+    let det = dx1 * dy2 - dx2 * dy1;
+    if det.abs() < 0.0001 || bmp.rgba.is_empty() {
         return;
     }
-    let x0 = p[0].x.min(p[1].x).min(p[2].x).floor().max(0.0) as usize;
-    let x1 = p[0].x.max(p[1].x).max(p[2].x).ceil().clamp(0.0, TOP_W as f32) as usize;
-    let y0 = p[0].y.min(p[1].y).min(p[2].y).floor().max(0.0) as usize;
-    let y1 = p[0].y.max(p[1].y).max(p[2].y).ceil().clamp(0.0, TOP_H as f32) as usize;
     let (w, h) = (bmp.tex_width as i32, bmp.tex_height as i32);
+    let plane = |t0: f32, t1: f32, t2: f32, size: i32| {
+        let (d1, d2) = ((t1 - t0) * size as f32, (t2 - t0) * size as f32);
+        (
+            t0 * size as f32,
+            (d1 * dy2 - d2 * dy1) / det,
+            (d2 * dx1 - d1 * dx2) / det,
+        )
+    };
+    let u_plane = plane(uv[0].0, uv[1].0, uv[2].0, w);
+    let v_plane = plane(uv[0].1, uv[1].1, uv[2].1, h);
+    let x0 = (p[0].x.min(p[1].x).min(p[2].x) - 0.5).ceil().max(0.0) as i32;
+    let x1 = (p[0].x.max(p[1].x).max(p[2].x) - 0.5).ceil().min(TOP_W as f32) as i32;
+    let edges = [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])].map(|(a, b)| {
+        let slope = if a.x == b.x {
+            0.0
+        } else {
+            (b.y - a.y) / (b.x - a.x)
+        };
+        (a, b, slope)
+    });
+    let masked = SW_MASK.with(|m| {
+        let m = m.borrow();
+        m.writing || m.active_bits != 0
+    });
+    let direct = !masked && fb.format == ctru_sys::GSP_BGR8_OES;
     let identity = *cx == swf::ColorTransform::IDENTITY;
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let weight = |a: RasterVertex, b: RasterVertex| edge(a.x, a.y, b.x, b.y, px, py) / area;
-            let weights = [weight(p[1], p[2]), weight(p[2], p[0]), weight(p[0], p[1])];
-            if weights.iter().any(|w| *w < -0.00001) {
-                continue;
+    let fixed = |value: f32| (value * 65536.0) as i64;
+    let (wide_w, wide_h) = (i64::from(w) << 16, i64::from(h) << 16);
+    for x in x0..x1 {
+        let sample_x = x as f32 + 0.5;
+        let mut low = f32::INFINITY;
+        let mut high = f32::NEG_INFINITY;
+        for &(a, b, slope) in &edges {
+            if sample_x >= a.x.min(b.x) && sample_x < a.x.max(b.x) {
+                let y = a.y + (sample_x - a.x) * slope;
+                low = low.min(y);
+                high = high.max(y);
             }
-            let mut u: f32 = (0..3).map(|i| weights[i] * uv[i].0).sum();
-            let mut v: f32 = (0..3).map(|i| weights[i] * uv[i].1).sum();
-            if repeat {
-                u = u.rem_euclid(1.0);
-                v = v.rem_euclid(1.0);
-            }
-            let tx = ((u * w as f32) as i32).clamp(0, w - 1);
-            let ty = ((v * h as f32) as i32).clamp(0, h - 1);
-            let s = &bmp.rgba[((ty * w + tx) * 4) as usize..][..4];
+        }
+        let y0 = (low - 0.5).ceil().max(0.0) as i32;
+        let y1 = (high - 0.5).ceil().min(TOP_H as f32) as i32;
+        if y0 >= y1 {
+            continue;
+        }
+        let (dx, dy) = (sample_x - p[0].x, y0 as f32 + 0.5 - p[0].y);
+        let mut u = fixed(u_plane.0 + u_plane.1 * dx + u_plane.2 * dy);
+        let mut v = fixed(v_plane.0 + v_plane.1 * dx + v_plane.2 * dy);
+        let (mut du, mut dv) = (fixed(u_plane.2), fixed(v_plane.2));
+        if repeat {
+            // Wrap once here so the inner loop only needs a compare.
+            u = u.rem_euclid(wide_w);
+            v = v.rem_euclid(wide_h);
+            du = du.rem_euclid(wide_w);
+            dv = dv.rem_euclid(wide_h);
+        }
+        let mut index = if direct {
+            x as usize * fb.stride_bytes + (fb.width - 1 - y0 as usize) * fb.bpp
+        } else {
+            0
+        };
+        for y in y0..y1 {
+            let tx = ((u >> 16) as i32).clamp(0, w - 1);
+            let ty = ((v >> 16) as i32).clamp(0, h - 1);
+            let texel = &bmp.rgba[((ty * w + tx) * 4) as usize..][..4];
             let mut color = Color {
-                r: s[0],
-                g: s[1],
-                b: s[2],
-                a: s[3],
+                r: texel[0],
+                g: texel[1],
+                b: texel[2],
+                a: texel[3],
             };
             if !identity {
                 color = apply_color_transform(color, cx);
             }
-            write_screen_pixel(fb, buf, x, y, color);
+            if !direct {
+                write_screen_pixel(fb, buf, x as usize, y as usize, color);
+            } else if color.a == 255 {
+                buf[index..index + 3].copy_from_slice(&[color.b, color.g, color.r]);
+            } else if color.a != 0 {
+                let alpha = u32::from(color.a);
+                for (target, source) in buf[index..index + 3].iter_mut().zip([color.b, color.g, color.r]) {
+                    // Same as dividing by 255, without the division.
+                    let mix = u32::from(source) * alpha + u32::from(*target) * (255 - alpha) + 128;
+                    *target = ((mix + (mix >> 8)) >> 8) as u8;
+                }
+            }
+            index = index.wrapping_sub(fb.bpp);
+            u += du;
+            v += dv;
+            if repeat {
+                if u >= wide_w {
+                    u -= wide_w;
+                }
+                if v >= wide_h {
+                    v -= wide_h;
+                }
+            }
         }
     }
 }

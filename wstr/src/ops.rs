@@ -118,6 +118,18 @@ pub fn str_eq(left: &WStr, right: &WStr) -> bool {
 }
 
 pub fn str_eq_ignore_case(left: &WStr, right: &WStr) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    if let (Units::Bytes(a), Units::Bytes(b)) = (left.units(), right.units()) {
+        // Most units are equal or plain ASCII: only fold the rest one by one.
+        return a.iter().zip(b).all(|(&a, &b)| {
+            a == b
+                || (a.is_ascii() && b.is_ascii() && a.eq_ignore_ascii_case(&b))
+                || (!(a.is_ascii() && b.is_ascii())
+                    && utils::swf_to_lowercase(a.into()) == utils::swf_to_lowercase(b.into()))
+        });
+    }
     let left = left.iter().map(utils::swf_to_lowercase);
     let right = right.iter().map(utils::swf_to_lowercase);
     left.eq(right)

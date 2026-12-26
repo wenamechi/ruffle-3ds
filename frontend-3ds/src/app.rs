@@ -23,7 +23,11 @@ const AUTO_FILE: &str = "/3ds/ruffle/auto";
 const DEV_FLAG: &str = "/3ds/ruffle/dev";
 const DIAG_FLAG: &str = "/3ds/ruffle/diag";
 const PAGE_SIZE: usize = 7;
-const MAX_TICK_MS: f64 = 100.0;
+/// At most one movie frame per drawn frame. Catching up would run the game
+/// logic several times for each picture, and logic is the slowest part.
+const MAX_TICK_MS: f64 = 34.0;
+/// Do not draw faster than 15 times per second.
+const MIN_RENDER_INTERVAL: Duration = Duration::from_millis(66);
 const VIEW_W: f64 = 400.0;
 const VIEW_H: f64 = 240.0;
 
@@ -1018,6 +1022,8 @@ impl<'a> App<'a> {
         let mut logged_first_render = false;
         let mut ticks_done = 0u32;
         let mut last_status = started;
+        let mut last_render = started;
+        let mut frames_drawn = 0u32;
 
         loop {
             if !self.apt.main_loop() {
@@ -1103,9 +1109,14 @@ impl<'a> App<'a> {
             }
             // Report every early step, then once a second.
             ticks_done = ticks_done.saturating_add(1);
-            let report = ticks_done <= 10 || last_status.elapsed() >= Duration::from_secs(1);
-            if report {
+            let report = ticks_done <= 10;
+            if !report && last_status.elapsed() >= Duration::from_secs(2) {
+                let fps = f64::from(frames_drawn) / last_status.elapsed().as_secs_f64();
+                draw_status(&format!("{fps:.1} cuadros por segundo"));
                 last_status = Instant::now();
+                frames_drawn = 0;
+            }
+            if report {
                 draw_status(&format!("4: logica, paso {ticks_done}"));
             }
             let tick_start = Instant::now();
@@ -1122,7 +1133,10 @@ impl<'a> App<'a> {
                 rlog!("click-watch: tick end frame={:?}", player.current_frame());
             }
             let render_start = Instant::now();
-            if player.needs_render() || pointer_dirty {
+            if (player.needs_render() || pointer_dirty) && last_render.elapsed() >= MIN_RENDER_INTERVAL
+            {
+                last_render = Instant::now();
+                frames_drawn += 1;
                 if watch {
                     rlog!("click-watch: render begin");
                 }

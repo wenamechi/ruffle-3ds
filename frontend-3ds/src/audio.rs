@@ -9,7 +9,7 @@ use ruffle_core::backend::audio::{
     SoundStreamInfo, SoundTransform, Substream, swf,
 };
 
-const SAMPLE_RATE: u32 = 22_050;
+const SAMPLE_RATE: u32 = 11_025;
 const CHANNELS: u8 = 2;
 const RING_FRAMES: usize = 22_050; // 1.0s planar stereo ring buffer
 const CHUNK_FRAMES: usize = 512;   // ~23ms refill chunk
@@ -168,6 +168,14 @@ impl AudioBackend for NdspAudioBackend {
         result
     }
 
+    fn register_sound_shared(
+        &mut self,
+        swf_sound: &swf::Sound,
+        movie_data: ruffle_core::tag_utils::SwfSlice,
+    ) -> Result<SoundHandle, RegisterError> {
+        self.mixer.register_sound_shared(swf_sound, movie_data)
+    }
+
     fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError> {
         let result = self.mixer.register_mp3(data);
         if should_log(&REGISTER_MP3_CALLS, 50) || result.is_err() {
@@ -303,6 +311,12 @@ impl AudioBackend for NdspAudioBackend {
 
 fn audio_thread(proxy: ruffle_core::backend::audio::AudioMixerProxy, stop: Arc<AtomicBool>) {
     log("audio: csnd planar mixer thread started");
+    // The main thread (priority 0x30) is busy almost all the time; this one
+    // sleeps between chunks, so give it a slightly higher priority.
+    // SAFETY: 0xFFFF8000 is the kernel's handle for the current thread.
+    unsafe {
+        ctru_sys::svcSetThreadPriority(0xFFFF_8000, 0x2F);
+    }
     unsafe {
         let ch_bytes = RING_FRAMES * core::mem::size_of::<i16>();
         let buf_l = ctru_sys::linearAlloc(ch_bytes) as *mut i16;

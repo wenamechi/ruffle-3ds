@@ -150,7 +150,7 @@ struct Sound {
     /// The audio data of this sound.
     ///
     /// This will be compressed in the format indicated by `format.compression`.
-    data: Arc<[u8]>,
+    data: ArcAsRef,
 
     /// Number of samples in this audio.
     /// This does not include `skip_sample_frames`.
@@ -524,17 +524,44 @@ impl AudioMixer {
 
         let sound = Sound {
             format: swf_sound.format.clone(),
-            data: Arc::from(data),
+            data: ArcAsRef::Owned(Arc::from(data)),
             num_sample_frames: swf_sound.num_samples,
             skip_sample_frames,
         };
         Ok(self.sounds.insert(sound))
     }
 
+    /// Like `register_sound`, but keeps a view of the movie instead of a copy.
+    /// `movie_data` must be the same bytes as `swf_sound.data`.
+    pub fn register_sound_shared(
+        &mut self,
+        swf_sound: &swf::Sound,
+        movie_data: SwfSlice,
+    ) -> Result<SoundHandle, RegisterError> {
+        if movie_data.data().len() != swf_sound.data.len() {
+            return self.register_sound(swf_sound);
+        }
+        let mut movie_data = movie_data;
+        let mut skip_sample_frames = 0;
+        if swf_sound.format.compression == AudioCompression::Mp3 {
+            if swf_sound.data.len() < 2 {
+                return Err(RegisterError::ShortMp3);
+            }
+            skip_sample_frames = u16::from_le_bytes([swf_sound.data[0], swf_sound.data[1]]);
+            movie_data.start += 2;
+        }
+        Ok(self.sounds.insert(Sound {
+            format: swf_sound.format.clone(),
+            data: ArcAsRef::Movie(movie_data),
+            num_sample_frames: swf_sound.num_samples,
+            skip_sample_frames,
+        }))
+    }
+
     /// Registers an external MP3 with the audio mixer.
     #[cfg(feature = "mp3")]
     pub fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError> {
-        let data = Arc::from(data);
+        let data: Arc<[u8]> = Arc::from(data);
         // Validate that this is actually MP3 data, and calculate duration and sample rate.
         let metadata = decoders::mp3_metadata(&data)?;
         let sound = Sound {
@@ -544,7 +571,7 @@ impl AudioMixer {
                 is_stereo: true,
                 is_16_bit: true,
             },
-            data,
+            data: ArcAsRef::Owned(data),
             num_sample_frames: metadata.num_sample_frames,
             skip_sample_frames: 0,
         };
@@ -584,7 +611,7 @@ impl AudioMixer {
         settings: &swf::SoundInfo,
     ) -> Result<SoundInstanceHandle, DecodeError> {
         let sound = &self.sounds[sound_handle];
-        let data = Cursor::new(ArcAsRef(Arc::clone(&sound.data)));
+        let data = Cursor::new(sound.data.clone());
         // Create a stream that decodes and resamples the sound.
         let stream = if sound.skip_sample_frames == 0
             && settings.in_sample.is_none()
@@ -684,7 +711,7 @@ impl AudioMixer {
     }
 
     pub fn get_sound_size(&self, sound: SoundHandle) -> Option<u32> {
-        self.sounds.get(sound).map(|s| s.data.len() as u32)
+        self.sounds.get(sound).map(|s| s.data.as_ref().len() as u32)
     }
 
     pub fn get_sound_format(&self, sound: SoundHandle) -> Option<&swf::SoundFormat> {
@@ -765,20 +792,27 @@ impl AudioMixerProxy {
     }
 }
 
-/// A dummy wrapper struct to implement `AsRef<[u8]>` for `Arc<Vec<u8>>`.
-/// Not having this trait causes problems when trying to use `Cursor<Vec<u8>>`.
-struct ArcAsRef(Arc<[u8]>);
+/// Sound bytes: either our own copy, or a view into the loaded movie, which
+/// avoids holding every embedded sound twice.
+#[derive(Clone)]
+enum ArcAsRef {
+    Owned(Arc<[u8]>),
+    Movie(SwfSlice),
+}
 
 impl AsRef<[u8]> for ArcAsRef {
     #[inline]
     fn as_ref(&self) -> &[u8] {
-        &self.0
+        match self {
+            ArcAsRef::Owned(data) => data,
+            ArcAsRef::Movie(slice) => slice.data(),
+        }
     }
 }
 
 impl Default for ArcAsRef {
     fn default() -> Self {
-        ArcAsRef(Arc::new([]))
+        ArcAsRef::Owned(Arc::new([]))
     }
 }
 
@@ -1072,6 +1106,15 @@ macro_rules! impl_audio_mixer_backend {
         #[inline]
         fn register_sound(&mut self, swf_sound: &swf::Sound) -> Result<SoundHandle, RegisterError> {
             self.$mixer.register_sound(swf_sound)
+        }
+
+        #[inline]
+        fn register_sound_shared(
+            &mut self,
+            swf_sound: &swf::Sound,
+            movie_data: $crate::tag_utils::SwfSlice,
+        ) -> Result<SoundHandle, RegisterError> {
+            self.$mixer.register_sound_shared(swf_sound, movie_data)
         }
 
         #[inline]

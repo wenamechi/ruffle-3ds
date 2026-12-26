@@ -2423,6 +2423,10 @@ impl Player {
         self.update_mouse_state(EnumSet::empty(), false, &mut false);
 
         // GC
+        self.gc_arena.borrow().metrics().set_pacing(gc_arena::metrics::Pacing {
+            sleep_factor: 1.0,
+            ..gc_arena::metrics::Pacing::DEFAULT
+        });
         self.gc_arena.borrow_mut().collect_debt();
 
         rval
