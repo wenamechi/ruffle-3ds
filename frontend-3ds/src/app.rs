@@ -1099,7 +1099,7 @@ impl<'a> App<'a> {
             }
             // Report every early step, then once a second.
             ticks_done = ticks_done.saturating_add(1);
-            let report = ticks_done <= 10 || last_status.elapsed() >= Duration::from_secs(1);
+            let report = true; ticks_done <= 10 || last_status.elapsed() >= Duration::from_secs(1);
             if report {
                 last_status = Instant::now();
                 draw_status(&format!("4: logica, paso {ticks_done}"));
