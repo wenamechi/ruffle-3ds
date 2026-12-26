@@ -1133,7 +1133,8 @@ impl Player {
             let button_event = ButtonKeyCode::from_input_event(&event)
                 .map(|key_code| ClipEvent::KeyPress { key_code });
 
-            if let InputEvent::KeyDown {
+            if context.avm2.is_loaded()
+                && let InputEvent::KeyDown {
                 key_code,
                 key_char,
                 key_location,
@@ -3202,7 +3203,11 @@ impl PlayerBuilder {
                 });
 
             Avm1::load_player_globals(context);
-            Avm2::load_player_globals(context);
+            // ActionScript 1/2 movies never run AVM2 code, and its standard
+            // library costs several megabytes: only load it for AS3.
+            if self.movie.as_ref().is_none_or(|m| m.is_action_script_3()) {
+                Avm2::load_player_globals(context);
+            }
 
             let stage = context.stage;
             stage.set_align(context, self.align);

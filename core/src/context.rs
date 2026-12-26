@@ -408,15 +408,17 @@ impl<'gc> UpdateContext<'gc> {
         // and has no associated `Loader` instance.
         // However, some properties are always accessible, and take their values
         // from the root SWF.
-        let stage_loader_info =
-            LoaderInfoObject::not_yet_loaded(&mut activation, swf, None, Some(root), true)
-                .expect("Failed to construct Stage LoaderInfo");
-        stage_loader_info.set_expose_content();
+        if activation.context.avm2.is_loaded() {
+            let stage_loader_info =
+                LoaderInfoObject::not_yet_loaded(&mut activation, swf, None, Some(root), true)
+                    .expect("Failed to construct Stage LoaderInfo");
+            stage_loader_info.set_expose_content();
 
-        activation
-            .context
-            .stage
-            .set_loader_info(activation.gc(), stage_loader_info);
+            activation
+                .context
+                .stage
+                .set_loader_info(activation.gc(), stage_loader_info);
+        }
 
         root.set_depth(0);
         root.set_perspective_projection(None); // Set default PerspectiveProjection

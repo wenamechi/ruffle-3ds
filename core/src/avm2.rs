@@ -256,6 +256,10 @@ impl<'gc> Avm2<'gc> {
     /// Return the current set of system classes.
     ///
     /// This function panics if the interpreter has not yet been initialized.
+    pub fn is_loaded(&self) -> bool {
+        self.system_classes.is_some()
+    }
+
     pub fn classes(&self) -> &SystemClasses<'gc> {
         self.system_classes.as_ref().unwrap()
     }

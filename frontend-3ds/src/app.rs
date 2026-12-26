@@ -13,6 +13,7 @@ use ruffle_core::backend::locale::DeterministicLocaleBackend;
 use ruffle_core::backend::log::LogBackend;
 use ruffle_core::events::{GamepadButton, KeyCode, MouseButton, PlayerEvent};
 use ruffle_core::tag_utils::SwfMovieData;
+use ruffle_core::config::Letterbox;
 use ruffle_core::{FloatDuration, PlayerBuilder, TickMode};
 use ruffle_render::backend::ViewportDimensions;
 
@@ -866,8 +867,11 @@ impl<'a> App<'a> {
                 Arc::clone(&presents),
             ))
             .with_viewport_dimensions(VIEW_W as u32, VIEW_H as u32, 1.0)
-            .with_gamepad_button_mapping(gamepad_mapping())
+            .with_gamepad_button_mapping(crate::keys::mapping(
+                &fs::read_to_string(path.with_extension("keys")).unwrap_or_default(),
+            ))
             .with_tick_mode(TickMode::ConstantRate)
+            .with_letterbox(Letterbox::On)
             .with_autoplay(true);
         // Sounds are copied into the mixer; `noaudio` saves that memory.
         if Path::new("/3ds/ruffle/noaudio").exists() {
@@ -1099,7 +1103,7 @@ impl<'a> App<'a> {
             }
             // Report every early step, then once a second.
             ticks_done = ticks_done.saturating_add(1);
-            let report = true; ticks_done <= 10 || last_status.elapsed() >= Duration::from_secs(1);
+            let report = ticks_done <= 10 || last_status.elapsed() >= Duration::from_secs(1);
             if report {
                 last_status = Instant::now();
                 draw_status(&format!("4: logica, paso {ticks_done}"));
@@ -1351,23 +1355,6 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
         lines.push(String::new());
     }
     lines
-}
-
-fn gamepad_mapping() -> HashMap<GamepadButton, KeyCode> {
-    HashMap::from([
-        (GamepadButton::South, KeyCode::ENTER),
-        (GamepadButton::East, KeyCode::ESCAPE),
-        (GamepadButton::North, KeyCode::X),
-        (GamepadButton::West, KeyCode::Y),
-        (GamepadButton::LeftTrigger, KeyCode::SHIFT),
-        (GamepadButton::RightTrigger, KeyCode::CONTROL),
-        (GamepadButton::Start, KeyCode::ENTER),
-        (GamepadButton::Select, KeyCode::ESCAPE),
-        (GamepadButton::DPadUp, KeyCode::UP),
-        (GamepadButton::DPadDown, KeyCode::DOWN),
-        (GamepadButton::DPadLeft, KeyCode::LEFT),
-        (GamepadButton::DPadRight, KeyCode::RIGHT),
-    ])
 }
 
 #[derive(Default)]

@@ -1,5 +1,6 @@
 //! Ordered draw batches and binary stencil-mask phases for the vector backend.
 pub const MAX_VERTICES: usize = 786_432;
+const MAX_BATCHES: usize = 4096;
 
 /// Identity affine, matching `Matrix::IDENTITY` in viewport pixels.
 pub const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -68,7 +69,7 @@ impl Plan {
             });
             self.texture_state = state;
         }
-        self.batches.len() <= 1024
+        self.batches.len() <= MAX_BATCHES
     }
     pub fn mask(&mut self, operation: u32, vertices: usize) -> bool {
         self.flush(vertices);
@@ -91,7 +92,7 @@ impl Plan {
             operation,
             matrix: self.transform,
         });
-        self.batches.len() <= 1024
+        self.batches.len() <= MAX_BATCHES
     }
     pub fn balanced(&self) -> bool {
         self.depth == 0 && !self.writing_mask
@@ -101,7 +102,7 @@ impl Plan {
             return false;
         }
         self.flush(vertices);
-        self.batches.len() <= 1024
+        self.batches.len() <= MAX_BATCHES
     }
 }
 

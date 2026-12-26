@@ -68,7 +68,7 @@ fn max_texture_side() -> u32 {
         .unwrap_or(512)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct FbBitmap {
     /// Logical size, as the SWF sees it.
     width: u32,
@@ -76,15 +76,24 @@ struct FbBitmap {
     /// Size of the (possibly downscaled) pixels in `rgba`.
     tex_width: u32,
     tex_height: u32,
-    rgba: Arc<Vec<u8>>,
+    /// Straight (not premultiplied) alpha.
+    rgba: Vec<u8>,
+    /// Bumped on every change, so GPU copies know when to refresh.
+    version: u32,
 }
 
-#[derive(Clone, Debug)]
+/// The pixels live in the handle, so they are freed when Ruffle drops it.
+#[derive(Debug)]
 struct FbBitmapHandle {
-    _id: u32,
+    id: u32,
+    data: RefCell<FbBitmap>,
 }
 
 impl BitmapHandleImpl for FbBitmapHandle {}
+
+fn bitmap_of(handle: &BitmapHandle) -> Option<&FbBitmapHandle> {
+    (handle.0.as_ref() as &dyn std::any::Any).downcast_ref::<FbBitmapHandle>()
+}
 
 #[derive(Clone, Debug)]
 struct FbShape {
@@ -93,58 +102,23 @@ struct FbShape {
 
 impl ShapeHandleImpl for FbShape {}
 
-/// Draws at or above this vertex count cache their local (untransformed)
-/// vertices. The per-instance affine runs on the GPU, so only the color
-/// transform can invalidate the cache between frames.
-const GPU_CACHE_MIN_VERTICES: usize = 16;
-
-#[derive(Clone, Default)]
-struct GpuVertexCache {
-    color_transform: Option<swf::ColorTransform>,
-    writing_mask: bool,
-    vertices: Vec<GpuVertex>,
-}
-
-impl std::fmt::Debug for GpuVertexCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GpuVertexCache")
-            .field("writing_mask", &self.writing_mask)
-            .field("vertices_len", &self.vertices.len())
-            .finish()
-    }
-}
-
 #[derive(Clone, Debug)]
 struct FbDraw {
     kind: FbDrawKind,
-    vertices: Vec<FbVertex>,
-    indices: Vec<u32>,
+    vertices: Box<[FbVertex]>,
+    indices: Box<[u32]>,
     mask_index_count: usize,
-    transformed: RefCell<TransformedVertices>,
-    gpu_cache: RefCell<GpuVertexCache>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct TransformedVertices {
-    transform: Option<Transform>,
-    vertices: Vec<RasterVertex>,
 }
 
 #[derive(Clone, Debug)]
 enum FbDrawKind {
     Color,
-    Gradient {
-        #[allow(dead_code)]
-        matrix: [[f32; 3]; 3],
-        #[allow(dead_code)]
-        gradient: TessGradient,
-    },
+    /// Bitmap fills, and gradients baked into small textures.
     Bitmap {
-        #[allow(dead_code)]
+        /// Local coordinates -> normalized texture coordinates.
         matrix: [[f32; 3]; 3],
         handle: Option<BitmapHandle>,
         is_smoothed: bool,
-        #[allow(dead_code)]
         is_repeating: bool,
     },
 }
@@ -244,15 +218,18 @@ unsafe extern "C" {
     ) -> bool;
     fn ruffle_gpu_texture(id: u32, pixels: *const u8, width: u32, height: u32) -> bool;
     fn ruffle_gpu_invalidate_texture(id: u32);
+    fn ruffle_gpu_delete_texture(id: u32);
     fn ruffle_gpu_exit();
     fn ruffle_gpu_sync();
 }
 
+const MAX_GPU_TEXTURES: usize = 256;
+
 struct CachedGpuTexture {
     handle: u32,
     transform: swf::ColorTransform,
-    id: u32,
-    dirty: bool,
+    version: u32,
+    last_frame: u32,
 }
 
 pub struct FramebufferRenderer {
@@ -260,12 +237,17 @@ pub struct FramebufferRenderer {
     gpu: bool,
     gpu_vertices: Vec<GpuVertex>,
     gpu_plan: GpuPlan,
-    gpu_texture_cache: RefCell<Vec<CachedGpuTexture>>,
+    /// Slot `i` is GPU texture id `i + 1`.
+    gpu_texture_cache: RefCell<Vec<Option<CachedGpuTexture>>>,
+    gpu_texture_pressure: std::cell::Cell<bool>,
+    frame_number: u32,
+    /// Off-screen target of the CPU renderer, so half-drawn frames never show.
+    back_buffer: Vec<u8>,
+    gradients: HashMap<String, BitmapHandle>,
     gpu_frame_logged: bool,
     gpu_last_frame: bool,
     fallback_logged: bool,
     tessellator: ShapeTessellator,
-    bitmaps: HashMap<u32, FbBitmap>,
     max_texture_side: u32,
     next_bitmap_id: u32,
     cursor: Cursor,
@@ -289,12 +271,15 @@ impl FramebufferRenderer {
             gpu,
             gpu_vertices: Vec::new(),
             gpu_plan: GpuPlan::default(),
-            gpu_texture_cache: RefCell::new(Vec::new()),
+            gpu_texture_cache: RefCell::new((0..MAX_GPU_TEXTURES).map(|_| None).collect()),
+            gpu_texture_pressure: Default::default(),
+            frame_number: 0,
+            back_buffer: Vec::new(),
+            gradients: HashMap::new(),
             gpu_frame_logged: false,
             gpu_last_frame: false,
             fallback_logged: false,
             tessellator: ShapeTessellator::new().with_tolerance_scale(tessellation_scale()),
-            bitmaps: HashMap::new(),
             max_texture_side: max_texture_side(),
             next_bitmap_id: 1,
             cursor,
@@ -309,37 +294,132 @@ impl FramebufferRenderer {
     fn alloc_bitmap(&mut self, bitmap: FbBitmap) -> BitmapHandle {
         let id = self.next_bitmap_id;
         self.next_bitmap_id += 1;
-        self.bitmaps.insert(id, bitmap);
-        let handle = BitmapHandle(Arc::new(FbBitmapHandle { _id: id }));
-        handle
+        BitmapHandle(Arc::new(FbBitmapHandle {
+            id,
+            data: RefCell::new(bitmap),
+        }))
     }
 
-    fn bitmap_from_handle(&self, handle: &BitmapHandle) -> Option<FbBitmap> {
-        let id = (handle.0.as_ref() as &dyn std::any::Any)
-            .downcast_ref::<FbBitmapHandle>()?
-            ._id;
-        self.bitmaps.get(&id).cloned()
-    }
-
-    fn update_bitmap_handle(&mut self, handle: &BitmapHandle, bitmap: FbBitmap) {
-        if let Some(handle) =
-            (handle.0.as_ref() as &dyn std::any::Any).downcast_ref::<FbBitmapHandle>()
-        {
-            if self.gpu {
-                for texture in self
-                    .gpu_texture_cache
-                    .borrow_mut()
-                    .iter_mut()
-                    .filter(|t| t.handle == handle._id)
-                {
-                    texture.dirty = true;
-                    unsafe {
-                        ruffle_gpu_invalidate_texture(texture.id);
-                    }
-                }
-            }
-            self.bitmaps.insert(handle._id, bitmap);
+    /// Release GPU textures that have not been drawn lately.
+    fn trim_gpu_textures(&mut self) {
+        let pressure = self.gpu_texture_pressure.replace(false);
+        let mut cache = self.gpu_texture_cache.borrow_mut();
+        let used = cache.iter().filter(|slot| slot.is_some()).count();
+        if !pressure && used <= 64 {
+            return;
         }
+        let max_age = if pressure { 1 } else { 90 };
+        for (index, slot) in cache.iter_mut().enumerate() {
+            if slot
+                .as_ref()
+                .is_some_and(|t| self.frame_number.wrapping_sub(t.last_frame) > max_age)
+            {
+                *slot = None;
+                // SAFETY: the C side drains the GPU before freeing.
+                unsafe { ruffle_gpu_delete_texture(index as u32 + 1) };
+            }
+        }
+    }
+
+    /// Bake a gradient into a small texture. Returns the handle and the factor
+    /// to apply to the horizontal texture coordinate.
+    fn gradient_texture(&mut self, gradient: &TessGradient) -> (BitmapHandle, f32) {
+        use ruffle_render::shape_utils::GradientType;
+        let linear = gradient.gradient_type == GradientType::Linear;
+        let mirrored = linear && gradient.repeat_mode == GradientSpread::Reflect;
+        let factor = if mirrored { 0.5 } else { 1.0 };
+        let key = format!("{gradient:?}");
+        if let Some(handle) = self.gradients.get(&key) {
+            return (handle.clone(), factor);
+        }
+        let (width, height) = if linear { (128u32, 1u32) } else { (64, 64) };
+        let focal = gradient.focal_point.to_f32().clamp(-0.98, 0.98);
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let u = (x as f32 + 0.5) / width as f32;
+                let v = (y as f32 + 0.5) / height as f32;
+                let mut t = match gradient.gradient_type {
+                    GradientType::Linear if mirrored => 1.0 - (1.0 - u * 2.0).abs(),
+                    GradientType::Linear => u,
+                    GradientType::Radial => (u * 2.0 - 1.0).hypot(v * 2.0 - 1.0),
+                    GradientType::Focal => {
+                        let (dx, dy) = (focal - (u * 2.0 - 1.0), -(v * 2.0 - 1.0));
+                        let length = dx.hypot(dy).max(0.0001);
+                        let (dx, dy) = (dx / length, dy / length);
+                        length / ((1.0 - focal * focal * dy * dy).sqrt() + focal * dx)
+                    }
+                };
+                if !linear {
+                    t = match gradient.repeat_mode {
+                        GradientSpread::Pad => t,
+                        GradientSpread::Repeat => t.fract(),
+                        GradientSpread::Reflect => 1.0 - (1.0 - t % 2.0).abs(),
+                    };
+                }
+                rgba.extend_from_slice(&gradient_color(gradient, t.clamp(0.0, 1.0) * 255.0));
+            }
+        }
+        let handle = self.alloc_bitmap(FbBitmap {
+            width,
+            height,
+            tex_width: width,
+            tex_height: height,
+            rgba,
+            version: 0,
+        });
+        if self.gradients.len() >= 160 {
+            self.gradients.clear();
+        }
+        self.gradients.insert(key, handle.clone());
+        (handle, factor)
+    }
+}
+
+fn gradient_color(gradient: &TessGradient, position: f32) -> [u8; 4] {
+    let records = &gradient.records;
+    let Some(first) = records.first() else {
+        return [0; 4];
+    };
+    let mut previous = first;
+    for record in records {
+        if position <= f32::from(record.ratio) {
+            let span = f32::from(record.ratio) - f32::from(previous.ratio);
+            let k = if span > 0.0 {
+                ((position - f32::from(previous.ratio)) / span).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * k) as u8;
+            let (a, b) = (previous.color, record.color);
+            return [mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b), mix(a.a, b.a)];
+        }
+        previous = record;
+    }
+    let c = previous.color;
+    [c.r, c.g, c.b, c.a]
+}
+
+/// Plain fades and tints run on the GPU through the vertex color. Only
+/// transforms that add or brighten need their own copy of the texture.
+fn split_color_transform(cx: &swf::ColorTransform) -> (Color, swf::ColorTransform) {
+    let multiply = cx.mult_rgba_normalized();
+    let simple = cx.r_add == 0
+        && cx.g_add == 0
+        && cx.b_add == 0
+        && cx.a_add == 0
+        && multiply.iter().all(|m| (0.0..=1.0).contains(m));
+    if simple {
+        let byte = |v: f32| (v * 255.0).round() as u8;
+        let color = Color {
+            r: byte(multiply[0]),
+            g: byte(multiply[1]),
+            b: byte(multiply[2]),
+            a: byte(multiply[3]),
+        };
+        (color, swf::ColorTransform::IDENTITY)
+    } else {
+        (Color::WHITE, *cx)
     }
 }
 
@@ -353,76 +433,68 @@ impl Drop for FramebufferRenderer {
     }
 }
 
+/// Returns the GPU texture id and sampler flags.
 fn gpu_texture(
     renderer: &FramebufferRenderer,
     handle: &BitmapHandle,
     cx: &swf::ColorTransform,
     smooth: bool,
     repeat: bool,
-) -> Option<(u32, u32, f32, f32)> {
-    let handle_id = (handle.0.as_ref() as &dyn std::any::Any)
-        .downcast_ref::<FbBitmapHandle>()?
-        ._id;
-    let bitmap = renderer.bitmaps.get(&handle_id)?;
-    if bitmap.width == 0 || bitmap.height == 0 || bitmap.tex_width > 1024 || bitmap.tex_height > 1024 {
+) -> Option<(u32, u32)> {
+    let bitmap = bitmap_of(handle)?;
+    let data = bitmap.data.borrow();
+    if data.width == 0 || data.height == 0 || data.tex_width > 1024 || data.tex_height > 1024 {
         return None;
     }
     let mut cache = renderer.gpu_texture_cache.borrow_mut();
-    let index = if let Some(index) = cache
-        .iter()
-        .position(|t| t.handle == handle_id && t.transform == *cx)
-    {
-        index
-    } else {
-        if cache.len() >= 128 {
-            return None;
-        }
-        let index = cache.len();
-        cache.push(CachedGpuTexture {
-            handle: handle_id,
-            transform: *cx,
-            id: index as u32 + 1,
-            dirty: true,
-        });
-        index
+    let found = cache.iter().position(|slot| {
+        slot.as_ref()
+            .is_some_and(|t| t.handle == bitmap.id && t.transform == *cx)
+    });
+    let index = match found {
+        Some(index) => index,
+        None => match cache.iter().position(Option::is_none) {
+            Some(index) => index,
+            None => {
+                renderer.gpu_texture_pressure.set(true);
+                return None;
+            }
+        },
     };
-    let texture = &mut cache[index];
-    if texture.dirty {
-        #[cfg(feature = "pointer-test")]
-        crate::rlog!(
-            "texture upload: handle={} gpu={} {}x{} color={:?}",
-            handle_id,
-            texture.id,
-            bitmap.width,
-            bitmap.height,
-            cx
-        );
+    let id = index as u32 + 1;
+    let fresh = cache[index]
+        .as_ref()
+        .is_some_and(|t| t.handle == bitmap.id && t.version == data.version);
+    if !fresh {
+        // SAFETY: the id is in range and `pixels` holds tex_width * tex_height RGBA.
+        unsafe { ruffle_gpu_invalidate_texture(id) };
         let converted;
         let pixels = if *cx == swf::ColorTransform::IDENTITY {
-            bitmap.rgba.as_slice()
+            data.rgba.as_slice()
         } else {
-            let multiply = cx.mult_rgba_normalized();
             let add = [
                 cx.r_add as f32,
                 cx.g_add as f32,
                 cx.b_add as f32,
                 cx.a_add as f32,
             ];
-            converted = crate::texture_pixels::transform(&bitmap.rgba, multiply, add);
+            converted =
+                crate::texture_pixels::transform(&data.rgba, cx.mult_rgba_normalized(), add);
             &converted
         };
-        if !unsafe { ruffle_gpu_texture(texture.id, pixels.as_ptr(), bitmap.tex_width, bitmap.tex_height) }
-        {
+        if !unsafe { ruffle_gpu_texture(id, pixels.as_ptr(), data.tex_width, data.tex_height) } {
+            renderer.gpu_texture_pressure.set(true);
+            cache[index] = None;
             return None;
         }
-        texture.dirty = false;
     }
-    Some((
-        texture.id,
-        u32::from(smooth) | (u32::from(repeat) << 1),
-        1.0,
-        1.0,
-    ))
+    cache[index] = Some(CachedGpuTexture {
+        handle: bitmap.id,
+        transform: *cx,
+        version: data.version,
+        last_frame: renderer.frame_number,
+    });
+    Some((id, u32::from(smooth) | (u32::from(repeat) << 1)))
 }
 
 fn collect_gpu_commands(
@@ -446,6 +518,8 @@ fn collect_gpu_commands(
                 let transform = compose_transform(parent, transform);
                 // The affine runs on the PICA200; vertices stay in local space.
                 plan.set_transform(matrix_of(&transform.matrix), output.len());
+                let ct = &transform.color_transform;
+                let color_identity = *ct == Default::default();
                 for draw in &shape.draws {
                     let texture = match &draw.kind {
                         FbDrawKind::Bitmap {
@@ -455,12 +529,13 @@ fn collect_gpu_commands(
                             is_repeating,
                         } => {
                             let Some(handle) = handle else {
-                                return false;
+                                continue;
                             };
-                            let Some((id, flags, u, v)) = gpu_texture(
+                            let (color, texture_cx) = split_color_transform(ct);
+                            let Some((id, flags)) = gpu_texture(
                                 renderer,
                                 handle,
-                                &transform.color_transform,
+                                &texture_cx,
                                 *is_smoothed,
                                 *is_repeating,
                             ) else {
@@ -470,16 +545,11 @@ fn collect_gpu_commands(
                             if !plan.texture(id, flags, output.len()) {
                                 return false;
                             }
-                            Some((*matrix, u, v))
+                            Some((matrix, color))
                         }
-                        _ => {
+                        FbDrawKind::Color => {
                             if !plan.texture(0, 0, output.len()) {
                                 return false;
-                            }
-                            if matches!(draw.kind, FbDrawKind::Gradient { .. }) {
-                                stats.bump_unsupported_command(
-                                    "Gradient(vertex-color approximation)",
-                                );
                             }
                             None
                         }
@@ -494,90 +564,30 @@ fn collect_gpu_commands(
                         return false;
                     }
                     stats.gpu_vertices += indices.len() as u64;
-                    let ct = &transform.color_transform;
-                    let color_identity = *ct == Default::default();
-                    if let Some((matrix, scale_u, scale_v)) = texture {
-                        // Bitmap fill on a shape: position is local, UV comes from
-                        // the fill's own texture matrix (independent of the
-                        // instance transform), so both are frame-stable.
-                        for &index in indices {
-                            let Some(src) = draw.vertices.get(index as usize) else {
-                                return false;
-                            };
-                            let u = (matrix[0][0] * src.x + matrix[1][0] * src.y + matrix[2][0])
-                                * scale_u;
-                            let v = 1.0
-                                - (matrix[0][1] * src.x + matrix[1][1] * src.y + matrix[2][1])
-                                    * scale_v;
-                            output.push(GpuVertex {
-                                x: src.x,
-                                y: src.y,
-                                r: 255,
-                                g: 255,
-                                b: 255,
-                                a: 255,
-                                u,
-                                v,
-                            });
-                        }
-                    } else if indices.len() >= GPU_CACHE_MIN_VERTICES {
-                        // Geometry is static in local space even when the object
-                        // is animated, so cache it and only rebuild when the
-                        // color transform changes.
-                        let mut cache = draw.gpu_cache.borrow_mut();
-                        let hit = cache.color_transform.as_ref() == Some(ct)
-                            && cache.writing_mask == plan.writing_mask
-                            && cache.vertices.len() == indices.len();
-                        if !hit {
-                            cache.vertices.clear();
-                            cache.vertices.reserve(indices.len());
-                            for &index in indices {
-                                let Some(src) = draw.vertices.get(index as usize) else {
-                                    return false;
-                                };
-                                let (r, g, b, a) = if color_identity {
-                                    (src.color.r, src.color.g, src.color.b, src.color.a)
-                                } else {
-                                    let c = apply_color_transform(src.color, ct);
-                                    (c.r, c.g, c.b, c.a)
-                                };
-                                cache.vertices.push(GpuVertex {
-                                    x: src.x,
-                                    y: src.y,
-                                    r,
-                                    g,
-                                    b,
-                                    a,
-                                    u: 0.0,
-                                    v: 0.0,
-                                });
-                            }
-                            cache.color_transform = Some(*ct);
-                            cache.writing_mask = plan.writing_mask;
-                        }
-                        output.extend_from_slice(&cache.vertices);
-                    } else {
-                        for &index in indices {
-                            let Some(src) = draw.vertices.get(index as usize) else {
-                                return false;
-                            };
-                            let (r, g, b, a) = if color_identity {
-                                (src.color.r, src.color.g, src.color.b, src.color.a)
-                            } else {
-                                let c = apply_color_transform(src.color, ct);
-                                (c.r, c.g, c.b, c.a)
-                            };
-                            output.push(GpuVertex {
-                                x: src.x,
-                                y: src.y,
-                                r,
-                                g,
-                                b,
-                                a,
-                                u: 0.0,
-                                v: 0.0,
-                            });
-                        }
+                    output.reserve(indices.len());
+                    for &index in indices {
+                        let Some(src) = draw.vertices.get(index as usize) else {
+                            return false;
+                        };
+                        let (color, u, v) = match texture {
+                            Some((m, color)) => (
+                                color,
+                                m[0][0] * src.x + m[1][0] * src.y + m[2][0],
+                                1.0 - (m[0][1] * src.x + m[1][1] * src.y + m[2][1]),
+                            ),
+                            None if color_identity => (src.color, 0.0, 0.0),
+                            None => (apply_color_transform(src.color, ct), 0.0, 0.0),
+                        };
+                        output.push(GpuVertex {
+                            x: src.x,
+                            y: src.y,
+                            r: color.r,
+                            g: color.g,
+                            b: color.b,
+                            a: color.a,
+                            u,
+                            v,
+                        });
                     }
                 }
             }
@@ -589,32 +599,32 @@ fn collect_gpu_commands(
             } => {
                 stats.render_bitmap += 1;
                 let transform = compose_transform(parent, transform);
-                let Some((id, flags, su, sv)) = gpu_texture(
-                    renderer,
-                    bitmap,
-                    &transform.color_transform,
-                    *smoothing,
-                    false,
-                ) else {
+                let (color, texture_cx) = split_color_transform(&transform.color_transform);
+                let Some((id, flags)) =
+                    gpu_texture(renderer, bitmap, &texture_cx, *smoothing, false)
+                else {
                     return false;
                 };
-                let Some(bmp) = renderer.bitmap_from_handle(bitmap) else {
+                let Some(handle) = bitmap_of(bitmap) else {
                     return false;
+                };
+                let (width, height) = {
+                    let data = handle.data.borrow();
+                    (data.width as f32, data.height as f32)
                 };
                 if !plan.texture(id, flags, output.len()) {
                     return false;
                 }
                 plan.set_transform(matrix_of(&transform.matrix), output.len());
-                let color = Color::WHITE;
                 for (u, v) in [(0., 0.), (1., 0.), (1., 1.), (0., 0.), (1., 1.), (0., 1.)] {
                     let mut vertex: GpuVertex = RasterVertex {
-                        x: u * bmp.width as f32,
-                        y: v * bmp.height as f32,
+                        x: u * width,
+                        y: v * height,
                         color,
                     }
                     .into();
-                    vertex.u = u * su;
-                    vertex.v = 1.0 - v * sv;
+                    vertex.u = u;
+                    vertex.v = 1.0 - v;
                     output.push(vertex);
                 }
             }
@@ -711,19 +721,22 @@ impl RenderBackend for FramebufferRenderer {
             }
             let kind = match draw.draw_type {
                 DrawType::Color => FbDrawKind::Color,
-                DrawType::Gradient { matrix, gradient } => {
-                    let gradient = mesh
-                        .gradients
-                        .get(gradient)
-                        .cloned()
-                        .unwrap_or(TessGradient {
-                            gradient_type: ruffle_render::shape_utils::GradientType::Linear,
-                            repeat_mode: GradientSpread::Pad,
-                            focal_point: swf::Fixed8::ZERO,
-                            interpolation: GradientInterpolation::Rgb,
-                            records: Vec::new(),
-                        });
-                    FbDrawKind::Gradient { matrix, gradient }
+                DrawType::Gradient { mut matrix, gradient } => {
+                    let Some(gradient) = mesh.gradients.get(gradient) else {
+                        continue;
+                    };
+                    let (handle, factor) = self.gradient_texture(gradient);
+                    for column in &mut matrix {
+                        column[0] *= factor;
+                    }
+                    FbDrawKind::Bitmap {
+                        matrix,
+                        handle: Some(handle),
+                        is_smoothed: true,
+                        is_repeating: gradient.repeat_mode != GradientSpread::Pad
+                            && gradient.gradient_type
+                                == ruffle_render::shape_utils::GradientType::Linear,
+                    }
                 }
                 DrawType::Bitmap(bitmap) => {
                     let handle = bitmap_source.bitmap_handle(bitmap.bitmap_id, self);
@@ -747,9 +760,7 @@ impl RenderBackend for FramebufferRenderer {
                     })
                     .collect(),
                 mask_index_count: draw.mask_index_count as usize,
-                indices: draw.indices,
-                transformed: RefCell::new(TransformedVertices::default()),
-                gpu_cache: RefCell::new(GpuVertexCache::default()),
+                indices: draw.indices.into_boxed_slice(),
             });
         }
         ShapeHandle(Arc::new(FbShape { draws }))
@@ -774,6 +785,10 @@ impl RenderBackend for FramebufferRenderer {
         _cache_entries: Vec<BitmapCacheEntry>,
     ) {
         self.frame_stats = CommandStats::default();
+        self.frame_number = self.frame_number.wrapping_add(1);
+        if self.gpu {
+            self.trim_gpu_textures();
+        }
         let collect_start = std::time::Instant::now();
         let mut vertices = std::mem::take(&mut self.gpu_vertices);
         vertices.clear();
@@ -871,16 +886,25 @@ impl RenderBackend for FramebufferRenderer {
         let Some(fb) = top_framebuffer() else {
             return;
         };
+        let mut back = std::mem::take(&mut self.back_buffer);
+        back.resize(fb.stride_bytes * fb.height, 0);
+        let target = TopFb {
+            ptr: back.as_mut_ptr(),
+            ..fb
+        };
+        clear_framebuffer(target, &mut back, clear);
+        self.execute_commands(target, &mut back, &commands, &Transform::default());
+        if let Some((x, y)) = self.cursor.lock().ok().and_then(|g| *g) {
+            draw_cursor(target, &mut back, x as i32, y as i32);
+        }
+        // SAFETY: both buffers cover the whole top framebuffer.
         unsafe {
             let buf = fb.as_mut_slice();
-            clear_framebuffer(fb, buf, clear);
-            self.execute_commands(fb, buf, &commands, &Transform::default());
-            if let Some((x, y)) = self.cursor.lock().ok().and_then(|g| *g) {
-                draw_cursor(fb, buf, x as i32, y as i32);
-            }
+            buf.copy_from_slice(&back);
             let _ = ctru_sys::GSPGPU_FlushDataCache(buf.as_ptr() as *mut _, buf.len() as u32);
             ctru_sys::gfxScreenSwapBuffers(ctru_sys::GFX_TOP, false);
         }
+        self.back_buffer = back;
         self.presents.fetch_add(1, Ordering::Relaxed);
         self.frames_in_window += 1;
         self.merge_stats();
@@ -911,7 +935,8 @@ impl RenderBackend for FramebufferRenderer {
             height: h,
             tex_width: tw,
             tex_height: th,
-            rgba: Arc::new(rgba),
+            rgba,
+            version: 0,
         }))
     }
 
@@ -926,12 +951,14 @@ impl RenderBackend for FramebufferRenderer {
         bitmap: Bitmap<'_>,
         _region: PixelRegion,
     ) -> Result<(), Error> {
-        if self.bitmap_from_handle(handle).is_none() {
+        let Some(target) = bitmap_of(handle) else {
             return Err(Error::Unimplemented("Unknown bitmap handle".into()));
-        }
+        };
         // `bitmap` holds the whole image, so rebuild the downscaled copy.
-        let bitmap = shrink_bitmap(bitmap, self.max_texture_side)?;
-        self.update_bitmap_handle(handle, bitmap);
+        let mut new = shrink_bitmap(bitmap, self.max_texture_side)?;
+        let mut data = target.data.borrow_mut();
+        new.version = data.version.wrapping_add(1);
+        *data = new;
         Ok(())
     }
 
@@ -1007,8 +1034,9 @@ impl FramebufferRenderer {
                 } => {
                     self.frame_stats.render_bitmap += 1;
                     let combined = compose_transform(parent, transform);
-                    if let Some(bmp) = self.bitmap_from_handle(bitmap) {
-                        draw_bitmap(fb_info, fb, &bmp, &combined, *smoothing);
+                    if let Some(bmp) = bitmap_of(bitmap) {
+                        let data = bmp.data.borrow();
+                        draw_bitmap(fb_info, fb, &data, &combined, *smoothing);
                     } else {
                         self.frame_stats
                             .bump_unsupported_command("RenderBitmap(missing)");
@@ -1025,14 +1053,7 @@ impl FramebufferRenderer {
                     if let Some(shape) =
                         (downcast.as_ref() as &dyn std::any::Any).downcast_ref::<FbShape>()
                     {
-                        for draw in &shape.draws {
-                            if matches!(draw.kind, FbDrawKind::Gradient { .. }) {
-                                self.frame_stats.bump_unsupported_command(
-                                    "Gradient(vertex-color approximation)",
-                                );
-                            }
-                        }
-                        draw_shape(fb_info, fb, shape, &combined, self);
+                        draw_shape(fb_info, fb, shape, &combined);
                     } else {
                         self.frame_stats
                             .bump_unsupported_command("RenderShape(downcast)");
@@ -1440,7 +1461,8 @@ fn mask_activate() {
 fn mask_deactivate() {
     SW_MASK.with(|m| {
         let mut s = m.borrow_mut();
-        s.writing = false;
+        // Ruffle redraws the mask shape now; it must stay invisible.
+        s.writing = true;
         if s.depth > 0 && s.depth <= 8 {
             s.active_bits &= !(1u8 << (s.depth - 1));
         }
@@ -1596,6 +1618,12 @@ fn rasterize_solid_triangle(
             },
         )
     });
+    // The fast fills below write straight into the framebuffer, so anything
+    // involving a mask has to go pixel by pixel through `write_screen_pixel`.
+    let masked = SW_MASK.with(|m| {
+        let m = m.borrow();
+        m.writing || m.active_bits != 0
+    });
     for x in x0..x1 {
         let sample_x = x as f32 + 0.5;
         let mut low = f32::INFINITY;
@@ -1613,7 +1641,7 @@ fn rasterize_solid_triangle(
         if y0 >= y1 {
             continue;
         }
-        if fb.format == ctru_sys::GSP_BGR8_OES && a.color.a == 255 {
+        if !masked && fb.format == ctru_sys::GSP_BGR8_OES && a.color.a == 255 {
             // A vertical screen span is contiguous in the rotated framebuffer.
             // Expand a BGR pattern with bulk copies instead of per-pixel stores.
             let start = x as usize * fb.stride_bytes + (fb.width - y1 as usize) * fb.bpp;
@@ -1626,7 +1654,7 @@ fn rasterize_solid_triangle(
                 span.copy_within(..count, filled);
                 filled += count;
             }
-        } else if fb.format == ctru_sys::GSP_BGR8_OES {
+        } else if !masked && fb.format == ctru_sys::GSP_BGR8_OES {
             let mut index = x as usize * fb.stride_bytes + (fb.width - 1 - y0 as usize) * fb.bpp;
             let alpha = a.color.a as u32;
             let inverse = 255 - alpha;
@@ -1800,16 +1828,28 @@ fn shrink_bitmap(bitmap: Bitmap<'_>, max_side: u32) -> Result<FbBitmap, Error> {
     let channels = if bitmap.format() == BitmapFormat::Rgb { 3 } else { 4 };
     let (w, h) = (bitmap.width(), bitmap.height());
     let (tw, th) = downscale::target_size(w, h, max_side);
-    let rgba = downscale::to_rgba(bitmap.data(), channels, w, h, tw, th).ok_or_else(|| {
+    let mut rgba = downscale::to_rgba(bitmap.data(), channels, w, h, tw, th).ok_or_else(|| {
         crate::rlog!("renderer: could not store bitmap {}x{}", w, h);
         Error::Unimplemented("Out of 3DS memory".into())
     })?;
+    if channels == 4 {
+        // Ruffle hands over premultiplied alpha; both renderers blend straight.
+        for pixel in rgba.chunks_exact_mut(4) {
+            let alpha = u32::from(pixel[3]);
+            if alpha > 0 && alpha < 255 {
+                for c in &mut pixel[..3] {
+                    *c = (u32::from(*c) * 255 / alpha).min(255) as u8;
+                }
+            }
+        }
+    }
     Ok(FbBitmap {
         width: w,
         height: h,
         tex_width: tw,
         tex_height: th,
-        rgba: Arc::new(rgba),
+        rgba,
+        version: 0,
     })
 }
 
@@ -1919,53 +1959,103 @@ fn draw_bitmap(fb: TopFb, buf: &mut [u8], bmp: &FbBitmap, transform: &Transform,
     }
 }
 
-fn draw_shape(
-    fb: TopFb,
-    buf: &mut [u8],
-    shape: &FbShape,
-    transform: &Transform,
-    _renderer: &FramebufferRenderer,
-) {
+fn draw_shape(fb: TopFb, buf: &mut [u8], shape: &FbShape, transform: &Transform) {
     let cx = &transform.color_transform;
     for draw in &shape.draws {
-        match &draw.kind {
-            FbDrawKind::Color | FbDrawKind::Gradient { .. } => {
-                let mut cached = draw.transformed.borrow_mut();
-                if cached.transform.as_ref() != Some(transform) {
-                    cached.vertices.clear();
-                    cached.vertices.extend(draw.vertices.iter().map(|v| {
-                        let (x, y) = transform_point(&transform.matrix, v.x, v.y);
-                        RasterVertex {
-                            x,
-                            y,
-                            color: apply_color_transform(v.color, cx),
-                        }
-                    }));
-                    cached.transform = Some(transform.clone());
+        let vertex = |index: u32| {
+            let v = draw.vertices.get(index as usize)?;
+            let (x, y) = transform_point(&transform.matrix, v.x, v.y);
+            Some((v, RasterVertex { x, y, color: v.color }))
+        };
+        for tri in draw.indices.chunks_exact(3) {
+            let (Some(a), Some(b), Some(c)) = (vertex(tri[0]), vertex(tri[1]), vertex(tri[2]))
+            else {
+                continue;
+            };
+            match &draw.kind {
+                FbDrawKind::Color => {
+                    let tint = |mut v: RasterVertex| {
+                        v.color = apply_color_transform(v.color, cx);
+                        v
+                    };
+                    rasterize_triangle(fb, buf, tint(a.1), tint(b.1), tint(c.1));
                 }
-                for tri in draw.indices.chunks_exact(3) {
-                    if let (Some(a), Some(b), Some(c)) = (
-                        cached.vertices.get(tri[0] as usize),
-                        cached.vertices.get(tri[1] as usize),
-                        cached.vertices.get(tri[2] as usize),
-                    ) {
-                        rasterize_triangle(fb, buf, *a, *b, *c);
-                    }
+                FbDrawKind::Bitmap {
+                    matrix: m,
+                    handle,
+                    is_repeating,
+                    ..
+                } => {
+                    let Some(bmp) = handle.as_ref().and_then(bitmap_of) else {
+                        continue;
+                    };
+                    let uv = |v: &FbVertex| {
+                        (
+                            m[0][0] * v.x + m[1][0] * v.y + m[2][0],
+                            m[0][1] * v.x + m[1][1] * v.y + m[2][1],
+                        )
+                    };
+                    rasterize_textured(
+                        fb,
+                        buf,
+                        [a.1, b.1, c.1],
+                        [uv(a.0), uv(b.0), uv(c.0)],
+                        &bmp.data.borrow(),
+                        cx,
+                        *is_repeating,
+                    );
                 }
             }
-            FbDrawKind::Bitmap {
-                handle,
-                is_smoothed,
-                ..
-            } => {
-                let Some(handle) = handle else {
-                    continue;
-                };
-                let Some(bmp) = _renderer.bitmap_from_handle(handle) else {
-                    continue;
-                };
-                draw_bitmap(fb, buf, &bmp, transform, *is_smoothed);
+        }
+    }
+}
+
+fn rasterize_textured(
+    fb: TopFb,
+    buf: &mut [u8],
+    p: [RasterVertex; 3],
+    uv: [(f32, f32); 3],
+    bmp: &FbBitmap,
+    cx: &swf::ColorTransform,
+    repeat: bool,
+) {
+    let area = edge(p[0].x, p[0].y, p[1].x, p[1].y, p[2].x, p[2].y);
+    if area.abs() < 0.0001 || bmp.rgba.is_empty() {
+        return;
+    }
+    let x0 = p[0].x.min(p[1].x).min(p[2].x).floor().max(0.0) as usize;
+    let x1 = p[0].x.max(p[1].x).max(p[2].x).ceil().clamp(0.0, TOP_W as f32) as usize;
+    let y0 = p[0].y.min(p[1].y).min(p[2].y).floor().max(0.0) as usize;
+    let y1 = p[0].y.max(p[1].y).max(p[2].y).ceil().clamp(0.0, TOP_H as f32) as usize;
+    let (w, h) = (bmp.tex_width as i32, bmp.tex_height as i32);
+    let identity = *cx == swf::ColorTransform::IDENTITY;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let weight = |a: RasterVertex, b: RasterVertex| edge(a.x, a.y, b.x, b.y, px, py) / area;
+            let weights = [weight(p[1], p[2]), weight(p[2], p[0]), weight(p[0], p[1])];
+            if weights.iter().any(|w| *w < -0.00001) {
+                continue;
             }
+            let mut u: f32 = (0..3).map(|i| weights[i] * uv[i].0).sum();
+            let mut v: f32 = (0..3).map(|i| weights[i] * uv[i].1).sum();
+            if repeat {
+                u = u.rem_euclid(1.0);
+                v = v.rem_euclid(1.0);
+            }
+            let tx = ((u * w as f32) as i32).clamp(0, w - 1);
+            let ty = ((v * h as f32) as i32).clamp(0, h - 1);
+            let s = &bmp.rgba[((ty * w + tx) * 4) as usize..][..4];
+            let mut color = Color {
+                r: s[0],
+                g: s[1],
+                b: s[2],
+                a: s[3],
+            };
+            if !identity {
+                color = apply_color_transform(color, cx);
+            }
+            write_screen_pixel(fb, buf, x, y, color);
         }
     }
 }

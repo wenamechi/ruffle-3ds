@@ -179,6 +179,9 @@ pub fn run_inner_goto_frame<'gc>(
 
 /// Broadcast a `enterFrame` event to all `DisplayObject`s.
 pub fn broadcast_frame_entered(context: &mut UpdateContext) {
+    if !context.avm2.is_loaded() {
+        return;
+    }
     let enter_frame_evt = EventObject::bare_default_event(context, "enterFrame");
     let dobject_constr = context.avm2.classes().display_object;
     Avm2::broadcast_event(context, enter_frame_evt, dobject_constr);
@@ -186,6 +189,9 @@ pub fn broadcast_frame_entered(context: &mut UpdateContext) {
 
 /// Broadcast a `frameConstructed` event to all `DisplayObject`s.
 pub fn broadcast_frame_constructed(context: &mut UpdateContext) {
+    if !context.avm2.is_loaded() {
+        return;
+    }
     let frame_constructed_evt = EventObject::bare_default_event(context, "frameConstructed");
     let dobject_constr = context.avm2.classes().display_object;
     Avm2::broadcast_event(context, frame_constructed_evt, dobject_constr);
@@ -193,9 +199,11 @@ pub fn broadcast_frame_constructed(context: &mut UpdateContext) {
 
 /// Broadcast a `exitFrame` event to all `DisplayObject`s.
 pub fn broadcast_frame_exited(context: &mut UpdateContext) {
-    let exit_frame_evt = EventObject::bare_default_event(context, "exitFrame");
-    let dobject_constr = context.avm2.classes().display_object;
-    Avm2::broadcast_event(context, exit_frame_evt, dobject_constr);
+    if context.avm2.is_loaded() {
+        let exit_frame_evt = EventObject::bare_default_event(context, "exitFrame");
+        let dobject_constr = context.avm2.classes().display_object;
+        Avm2::broadcast_event(context, exit_frame_evt, dobject_constr);
+    }
 
     LoadManager::run_exit_frame(context);
 }

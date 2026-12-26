@@ -5,6 +5,9 @@ mod downscale;
 mod memory;
 
 #[cfg(target_os = "horizon")]
+mod keys;
+
+#[cfg(target_os = "horizon")]
 mod texture_pixels;
 
 // By default libctru gives up to 32 MiB to the linear heap (GPU/audio), which
@@ -12,7 +15,7 @@ mod texture_pixels;
 #[cfg(target_os = "horizon")]
 #[used]
 #[unsafe(no_mangle)]
-pub static mut __ctru_linear_heap_size: u32 = 8 * 1024 * 1024;
+pub static mut __ctru_linear_heap_size: u32 = 9 * 1024 * 1024;
 
 #[cfg(target_os = "horizon")]
 mod gpu_commands;

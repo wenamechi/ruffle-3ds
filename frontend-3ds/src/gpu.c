@@ -21,7 +21,8 @@ static void gpu_trace(const char *msg) {
    matrix) is applied by the vertex shader before the viewport projection. */
 typedef struct { float x, y; u8 r, g, b, a; float u, v; } RuffleVertex;
 typedef struct { u32 first, count, operation; float a, b, c, d, tx, ty; } RuffleBatch;
-#define INITIAL_VERTICES 65535
+/* Allocated once up front: growing needs both buffers in the small linear heap. */
+#define INITIAL_VERTICES 163840
 #define MAX_VERTICES 786432
 static C3D_RenderTarget* target;
 static DVLB_s* shader;
@@ -33,7 +34,7 @@ static int projection_uniform;
 static int model_uniform;
 static bool ready;
 
-#define MAX_TEXTURES 128
+#define MAX_TEXTURES 256
 typedef struct {u32 id; bool dirty; C3D_Tex texture;} TextureEntry;
 static TextureEntry textures[MAX_TEXTURES];
 void ruffle_gpu_sync(void);
@@ -46,6 +47,14 @@ static TextureEntry* find_texture(u32 id) {
 void ruffle_gpu_invalidate_texture(u32 id) {
     TextureEntry* entry=find_texture(id);
     if(entry) entry->dirty=true;
+}
+
+void ruffle_gpu_delete_texture(u32 id) {
+    TextureEntry* entry=find_texture(id);
+    if(!entry) return;
+    ruffle_gpu_sync();
+    C3D_TexDelete(&entry->texture);
+    entry->id=0;
 }
 
 bool ruffle_gpu_texture(u32 id,const u8* source,u32 width,u32 height) {
@@ -125,13 +134,18 @@ bool ruffle_gpu_draw(const RuffleVertex* source, unsigned count, u32 clear,
             batches[i].count>count-batches[i].first) return false;
     }
     if (count > vertex_cap) {
-        u32 next_cap = vertex_cap ? vertex_cap : INITIAL_VERTICES;
-        while (next_cap < count) next_cap *= 2;
+        u32 next_cap = (count + 16383) & ~16383u;
         if (next_cap > MAX_VERTICES) next_cap = MAX_VERTICES;
+        if (count > next_cap) return false;
         ruffle_gpu_sync();
-        RuffleVertex* grown = linearAlloc(sizeof(RuffleVertex) * next_cap);
-        if (!grown) return false;
+        /* Free first: the linear heap cannot hold the old and new buffers at once. */
         linearFree(vertices);
+        RuffleVertex* grown = linearAlloc(sizeof(RuffleVertex) * next_cap);
+        if (!grown) {
+            vertices = linearAlloc(sizeof(RuffleVertex) * vertex_cap);
+            if (!vertices) vertex_cap = 0;
+            return false;
+        }
         vertices = grown;
         vertex_cap = next_cap;
     }
