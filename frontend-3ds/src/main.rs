@@ -12,7 +12,7 @@ mod texture_pixels;
 #[cfg(target_os = "horizon")]
 #[used]
 #[unsafe(no_mangle)]
-pub static mut __ctru_linear_heap_size: u32 = 14 * 1024 * 1024;
+pub static mut __ctru_linear_heap_size: u32 = 8 * 1024 * 1024;
 
 #[cfg(target_os = "horizon")]
 mod gpu_commands;
