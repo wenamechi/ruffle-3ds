@@ -28,11 +28,8 @@ jobs:
           OUT=target/armv6k-nintendo-3ds/release
           cp frontend-3ds/dist/ruffle_3ds.rsf /tmp/app.rsf
           printf '\nRomFs:\n  RootPath: "%s"\n' "$PWD/frontend-3ds/romfs" >> /tmp/app.rsf
-          # Permisos extra que antes daba la plantilla de "-desc app:2". Esa opcion
-          # ignoraba SystemMode y dejaba la app en 64 MB en vez de 96 MB.
-          for n in 4 5 7 13 14 16; do sed -i "/^  SystemCallAccess:/a\\    Extra$n: $n" /tmp/app.rsf; done
           makerom -f cia -o $OUT/ruffle_3ds.cia -elf $OUT/ruffle_3ds.elf -rsf /tmp/app.rsf \
-            -icon frontend-3ds/dist/ruffle_3ds.smdh -banner frontend-3ds/dist/banner.bnr
+            -icon frontend-3ds/dist/ruffle_3ds.smdh -banner frontend-3ds/dist/banner.bnr -desc app:2
       - uses: actions/upload-artifact@v4
         with:
           name: ruffle-3ds-old3ds
